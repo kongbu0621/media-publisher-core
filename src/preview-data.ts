@@ -106,6 +106,37 @@ function timeView(time: Report['containerDuration'], expected: 'duration_ts' | '
   if (time === null || (time.source !== undefined && time.source !== expected)) return null
   return pick(time, ['unit', 'source', 'numerator', 'denominator'])
 }
+
+// These measurements are shared by all targets, including ones without a
+// display or duration limit. Keep only values supported by the input stream.
+// Never fill gaps by rotating the encoded size or using the decoder clock.
+function displayAxis(row: Stream, axis: 'displayWidth' | 'displayHeight') {
+  const { rotation, pixelAspect, width, height } = row
+  const value = row[axis]
+  if (value == null || (pixelAspect !== undefined && pixelAspect !== '1:1')) return null
+  if (rotation === undefined) {
+    // A legacy report can omit the rotation. Two equal display axes
+    // cannot both use the same encoded axis of a non-square image.
+    if (width !== height && row.displayWidth === row.displayHeight) return null
+    return value === width || value === height ? value : null
+  }
+  if (rotation === null || ![0, 90, 180, 270].includes(rotation)) return null
+  const swapped = rotation === 90 || rotation === 270
+  const encoded = (axis === 'displayWidth') !== swapped ? width : height
+  return value === encoded ? value : null
+}
+
+function streamTime(row: Stream) {
+  const time = timeView(row.streamDuration, 'duration_ts')
+  if (time === null || row.timeBase === undefined) return time
+  const base = /^([1-9]\d{0,15})\/([1-9]\d{0,15})$/.exec(row.timeBase ?? '')
+  if (!base) return null
+  // duration / timeBase must be integral. Compare without rounding.
+  const n = BigInt(time.numerator) * BigInt(base[2]!)
+  const d = BigInt(time.denominator) * BigInt(base[1]!) * (time.unit === 'ms' ? 1000n : 1n)
+  return n % d === 0n ? time : null
+}
+
 function streamView(row: Stream): Stream {
   return {
     ...pick(row, [
@@ -123,10 +154,9 @@ function streamView(row: Stream): Stream {
       'language',
       'startPts',
     ]),
-    // Older JSON projections may omit either axis.
-    displayWidth: row.displayWidth ?? null,
-    displayHeight: row.displayHeight ?? null,
-    streamDuration: timeView(row.streamDuration, 'duration_ts'),
+    displayWidth: displayAxis(row, 'displayWidth'),
+    displayHeight: displayAxis(row, 'displayHeight'),
+    streamDuration: streamTime(row),
   }
 }
 function checkedView(row: Checked): Checked {

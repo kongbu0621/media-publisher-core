@@ -763,3 +763,93 @@ test('a duration with an explicit source from the other clock is not displayed o
       }
     }
 })
+
+test('display axes need matching file evidence even when the target only limits encoded cover size', () => {
+  for (const [metadata, display, expected] of [
+    [{ rotation: 90 }, [160, 120], [160, 120]],
+    [{ rotation: 270 }, [160, 9000], [160, null]],
+    [{ rotation: 180 }, [1, 160], [null, 160]],
+    [{ rotation: 0 }, [null, 160], [null, 160]],
+    [{ rotation: null }, [120, 160], [null, null]],
+    [{ rotation: 45 }, [120, 160], [null, null]],
+    [{ pixelAspect: '2:1' }, [120, 160], [null, null]],
+    [{ pixelAspect: null }, [120, 160], [null, null]],
+    [{}, [160, 120], [160, 120]],
+    [{}, [120, 120], [null, null]],
+    [{ width: 160 }, [160, 160], [160, 160]],
+    [{ width: null }, [120, 160], [null, 160]],
+  ]) {
+    const q = sample()
+    const t = q.targets[0]
+    const info = { ...metadata, displayWidth: display[0], displayHeight: display[1] }
+    for (const a of [q.video, t.cover]) Object.assign(a.report.streamInventory[0], info)
+    const p = plan(q)
+    for (const ref of [p.video, p.targets[0].cover]) {
+      const row = ref.inventory[0]
+      assert.deepEqual([row.displayWidth, row.displayHeight], expected, JSON.stringify(info))
+      assert.equal(row.width, q.video.report.streamInventory[0].width)
+      assert.equal(row.height, 160)
+    }
+    assert.equal(p.targets[0].cover.reportDigest, digest(t.cover.report))
+    assert.equal(p.targets[0].decision.actions.COVER, metadata.width === null ? 'UNRESOLVED' : 'ALLOW')
+    // Selecting DISPLAY must not change the shared view. Check it against
+    // the axes accepted by Specs, including an independent over-limit axis.
+    t.profile.dimensions = { basis: 'DISPLAY', maxWidth: 100, maxHeight: 100 }
+    const withLimits = plan(q)
+    assert.deepEqual(withLimits.video, p.video)
+    const d = withLimits.targets[0].decision
+    assert.deepEqual(
+      d,
+      evaluate(t.profile, { video: q.video, cover: t.cover }, t.fields, t.capabilities, q.asOf)
+    )
+    assert.deepEqual(
+      d.measurements.filter((m) => m.basis === 'DISPLAY').map((m) => m.actual),
+      expected.filter((n) => n !== null)
+    )
+  }
+})
+
+test('stream durations use whole input ticks, independent of container time and decoder clock', () => {
+  const q = sample()
+  const t = q.targets[0]
+  const r = q.video.report
+  r.containerDuration = { numerator: '3', denominator: '1', unit: 's', source: 'format.duration' }
+  r.checkedStreams[0].range = { start: '0', end: '10', timeBase: '1/25' }
+  const original = plan(q)
+  for (const [timeBase, numerator, denominator, unit, valid] of [
+    ['1/25', '1001', '1', 'ms', false],
+    ['1/30000', '1001', '1', 'ms', true],
+    ['1001/30000', '1001', '1000', 's', true],
+    ['1001/30000', '1', '1', 's', false],
+    ['1/25', '0', '1', 's', true],
+    ['1/1', '1' + '0'.repeat(62) + '1', '1' + '0'.repeat(63), 's', false],
+    ['0/1', '1', '1', 's', false],
+    ['1/0', '1', '1', 's', false],
+    [null, '1', '1', 's', false],
+  ]) {
+    const time = { numerator, denominator, unit, source: 'duration_ts' }
+    for (const a of [q.video, t.cover])
+      Object.assign(a.report.streamInventory[0], { timeBase, streamDuration: time })
+    delete t.profile.duration
+    const { next } = comparePreview(original, q)
+    assert.equal(next.targets[0].decision.state, 'ALLOW')
+    for (const ref of [next.video, next.targets[0].cover])
+      assert.deepEqual(ref.inventory[0].streamDuration, valid ? time : null)
+    assert.deepEqual(next.video.containerDuration, r.containerDuration)
+    assert.equal(next.video.reportDigest, digest(r))
+    t.profile.duration = {
+      durationBasis: 'PRIMARY_VIDEO',
+      inclusive: true,
+      numerator: '5',
+      denominator: '1',
+      unit: 's',
+    }
+    const preview = plan(q)
+    assert.deepEqual(preview.video, next.video)
+    assert.equal(preview.targets[0].decision.state, valid ? 'ALLOW' : 'UNRESOLVED')
+    assert.deepEqual(
+      preview.targets[0].decision,
+      evaluate(t.profile, { video: q.video, cover: t.cover }, t.fields, t.capabilities, q.asOf)
+    )
+  }
+})
