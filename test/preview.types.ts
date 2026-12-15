@@ -8,6 +8,9 @@ const card: PreviewCard = comparePreview(previous, input).next.targets[0]!
 const frames: number = card.cover!.checked[0]!.frames
 const kind: string = previous.video.inventory[0]!.kind
 
+const codec: string | null | undefined = card.cover!.inventory[0]!.codec
+// @ts-expect-error optional Quality metadata is read-only
+card.cover!.inventory[0]!.codec = codec ?? null
 // @ts-expect-error stream fields are known
 void previous.video.inventory[0]!.missingField
 // @ts-expect-error individual checked rows are frozen too

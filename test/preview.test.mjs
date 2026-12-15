@@ -512,3 +512,140 @@ test('a disputed report cannot supply shared facts against a healthy cover', () 
     assert.equal(comparePreview(next, input).same, true)
   }
 })
+
+test('only preview data is projected, while decisions and digests still use original inputs', () => {
+  const q = sample(),
+    t = q.targets[0]
+  const marker = 'local-diagnostics-only'
+  const notes = { workDirectory: marker, details: [marker] }
+  const time = { numerator: '20', denominator: '10', unit: 's' }
+  for (const a of [q.video, t.cover]) {
+    const r = a.report
+    r.containerDuration = { ...time, source: 'format.duration', notes }
+    Object.assign(r.streamInventory[0], {
+      codec: 'example',
+      language: null,
+      startPts: '0',
+      default: true,
+      notes,
+      streamDuration: { ...time, source: 'duration_ts', notes },
+    })
+    Object.assign(r.checkedStreams[0], { notes, range: { start: '0', end: '1', timeBase: '1/25', notes } })
+  }
+  const untouched = structuredClone(q)
+  const p = plan(q)
+  const card = p.targets[0]
+  assert.equal(card.decision.state, 'ALLOW')
+  assert.deepEqual(q, untouched)
+  assert.ok(!JSON.stringify(p).includes(marker))
+  for (const [view, source] of [
+    [p.video, q.video],
+    [card.cover, t.cover],
+  ]) {
+    assert.equal(view.reportDigest, digest(source.report))
+    assert.deepEqual(view.containerDuration, { ...time, source: 'format.duration' })
+    assert.deepEqual(view.inventory[0].streamDuration, { ...time, source: 'duration_ts' })
+    assert.equal(view.inventory[0].codec, 'example')
+    assert.equal(view.inventory[0].default, true)
+    assert.equal(view.inventory[0].startPts, '0')
+    assert.equal(view.inventory[0].language, null)
+    assert.deepEqual(view.checked[0].range, { start: '0', end: '1', timeBase: '1/25' })
+  }
+  assert.equal(comparePreview(p, JSON.parse(JSON.stringify(q))).same, true)
+  t.cover.report.checkedStreams[0].range.notes = { source: 'changed' }
+  const { same, next } = comparePreview(p, q)
+  assert.equal(same, false)
+  assert.notEqual(next.targets[0].cover.reportDigest, card.cover.reportDigest)
+  assert.deepEqual(next.targets[0].cover.checked, card.cover.checked)
+  assert.deepEqual(next.targets[1], p.targets[1])
+  // Filtering for display must never remove a finding from Specs.
+  t.fields.editor = notes
+  t.profile.duration = { ...time, durationBasis: 'CONTAINER', inclusive: true }
+  const other = plan(q).targets[0]
+  assert.ok(!JSON.stringify(other).includes(marker))
+  assert.deepEqual(
+    other.decision,
+    evaluate(t.profile, { video: q.video, cover: t.cover }, t.fields, t.capabilities, q.asOf)
+  )
+  assert.equal(other.decision.state, 'UNRESOLVED')
+  assert.ok(other.decision.issues.some((i) => i.code === 'UNKNOWN_FIELD'))
+  assert.ok(other.decision.issues.some((i) => i.code === 'DURATION_UNKNOWN'))
+})
+test('reject impossible measurements even without platform limits, and preserve null or exact values', () => {
+  const q = sample()
+  delete q.targets[0].profile.cover
+  const p = plan(q)
+  for (const role of ['video', 'cover']) {
+    for (const key of ['containerDuration', 'streamDuration']) {
+      for (const [numerator, denominator] of [
+        ['1', '0'],
+        ['1', '00'],
+        ['0', '-1'],
+        ['-1', '1'],
+        ['', '1'],
+        ['1e4', '1'],
+        ['1', 'NaN'],
+        ['1', '1'.repeat(65)],
+        ['1'.repeat(65), '1'],
+      ]) {
+        const current = structuredClone(q)
+        const r = (role === 'video' ? current.video : current.targets[0].cover).report
+        const entry = key === 'containerDuration' ? r : r.streamInventory[0]
+        entry[key] = { numerator, denominator, unit: 's' }
+        assert.throws(() => comparePreview(p, current), role === 'video' ? /INVALID_VIDEO/ : /INVALID_COVER/)
+      }
+    }
+    for (const key of ['width', 'height', 'displayWidth', 'displayHeight'])
+      for (const n of [-1, 0]) {
+        const current = structuredClone(q)
+        const r = (role === 'video' ? current.video : current.targets[0].cover).report
+        r.streamInventory[0][key] = n
+        assert.throws(() => plan(current), role === 'video' ? /INVALID_VIDEO/ : /INVALID_COVER/)
+      }
+  }
+  const time = { numerator: '0', denominator: '1', unit: 's' }
+  q.video.report.containerDuration = time
+  q.video.report.streamInventory[0].streamDuration = {
+    numerator: '9'.repeat(64),
+    denominator: '7'.repeat(64),
+    unit: 'ms',
+  }
+  q.targets[0].cover.report.streamInventory[0].width = null
+  const preview = plan(q)
+  assert.deepEqual(preview.video.containerDuration, time)
+  assert.deepEqual(
+    preview.video.inventory[0].streamDuration,
+    q.video.report.streamInventory[0].streamDuration
+  )
+  assert.equal(preview.targets[0].cover.inventory[0].width, null)
+  assert.equal(preview.targets[0].decision.state, 'ALLOW')
+})
+
+test('an unknown first measurement cannot mask later conflicts in a shared cover', () => {
+  const q = sample()
+  q.targets = [0, 1, 2, 3].map((i) => {
+    const t = structuredClone(q.targets[0])
+    t.capabilities.stableAccountId = t.capabilities.account.scope.stableAccountId = 'id-' + i
+    if (i === 3) t.cover = asset('d', true)
+    return t
+  })
+  const [unknown, first, second] = q.targets
+  unknown.cover.report.streamInventory[0].width = null
+  const original = plan(q)
+  assert.deepEqual(
+    original.targets.map((t) => t.decision.state),
+    ['UNRESOLVED', 'ALLOW', 'ALLOW', 'ALLOW']
+  )
+  second.cover.report.streamInventory[0].width++
+  for (const targets of [q.targets, q.targets.toReversed()]) {
+    assert.throws(() => comparePreview(original, { ...q, targets }), /CONFLICTING_COVER/)
+  }
+  first.cover.report.checkedStreams = []
+  const { same, next } = comparePreview(original, q)
+  assert.equal(same, false)
+  assert.deepEqual(
+    next.targets.map((t) => t.decision.state),
+    ['UNRESOLVED', 'UNRESOLVED', 'ALLOW', 'ALLOW']
+  )
+  assert.deepEqual(next.targets[3], original.targets[3])
+})

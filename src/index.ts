@@ -1,7 +1,7 @@
 import { digest, evaluate, exampleCapabilities, exampleProfiles } from '@kongbu0621/media-platform-specs'
 import type { Asset, Capabilities, Decision, Fields, Profile } from '@kongbu0621/media-platform-specs'
 
-import { type AssetReference, record, only, checkFields, reference } from './preview-data.js'
+import { type AssetReference, record, only, previewFields, reference } from './preview-data.js'
 
 export interface Target {
   profile: Profile
@@ -70,7 +70,6 @@ function cardFor(target: Target, video: Asset, asOf: number, ids: Set<string>): 
   )
     throw TypeError('UNSUPPORTED_PREVIEW_SCOPE')
 
-  checkFields(fields)
   // A missing cover is distinct from a supplied invalid cover. Use one
   // presence decision for the reference, the facts and the ordered steps.
   const facts = cover === undefined ? { video } : { video, cover }
@@ -79,7 +78,7 @@ function cardFor(target: Target, video: Asset, asOf: number, ids: Set<string>): 
     platform,
     entry,
     stableAccountId,
-    fields,
+    fields: previewFields(fields),
     cover: coverRef,
     steps: [
       'UPLOAD_VIDEO',
