@@ -107,6 +107,13 @@ function fixture(t) {
       owner TEXT NOT NULL, PRIMARY KEY(platform,subject,asset),
       FOREIGN KEY(owner,platform,subject,asset) REFERENCES targets(id,platform,subject,asset)
     ) STRICT;
+    -- One-way decisions survive a stale queue projection. The payload is
+    -- the state observed at stop or the permanent handoff identifier.
+    CREATE TABLE decisions(
+      id TEXT NOT NULL REFERENCES targets(id), kind TEXT NOT NULL CHECK(kind IN ('STOP','HANDOFF')),
+      version INTEGER NOT NULL CHECK(version>0 AND version<=9007199254740991),
+      value TEXT NOT NULL, PRIMARY KEY(id,kind)
+    ) STRICT;
     CREATE TABLE actions(
       op TEXT PRIMARY KEY, id TEXT NOT NULL REFERENCES targets(id), step TEXT NOT NULL,
       slot INTEGER NOT NULL, part INTEGER NOT NULL, attempt INTEGER NOT NULL,
@@ -297,9 +304,48 @@ function original(db,id) {
   return {...t,mode:row[2]}
 }
 
+function decision(db,id,kind) {
+  return db.prepare('SELECT version,value FROM decisions WHERE id=? AND kind=?').get(id,kind)
+}
+
+function recordDecision(db,id,kind,version,value) {
+  assert.ok(db.isTransaction)
+  db.prepare('INSERT INTO decisions VALUES(?,?,?,?)').run(id,kind,version,value)
+  const fact = decision(db,id,kind)
+  const t = original(db,id)
+  if (fact?.version!==version || fact.value!==value || t?.version!==version ||
+      (kind==='STOP' ? t.stopped!==1 || t.state!==value :
+        t.state!=='HANDOFF' || t.handoff!==value || t.stopped || t.disputed))
+    throw Error('INCOMPLETE_DECISION')
+}
+
+// Stable facts can veto a projection. They never confer authority. The
+// transfer call runs after inserting the single successor in this transaction.
+// This single-step model accepts only published observations. Any such
+// observation on the same ordinary video history precludes a new delivery.
+function historyAllows(db,t,step) {
+  if (!t) return false
+  const stop = decision(db,t.id,'STOP')
+  const handoff = decision(db,t.id,'HANDOFF')
+  if (step==='TRANSFER') {
+    if (stop?.version!==t.version || stop.value!==t.state) return false
+  } else {
+    if (db.prepare('SELECT 1 FROM targets WHERE prior=?').get(t.id)) return false
+    if (stop) return false
+  }
+  if (step==='DELIVER' && t.mode==='HANDOFF') {
+    if (handoff?.version!==t.version || handoff.value!==t.handoff) return false
+  } else if (handoff) return false
+  const seen = db.prepare(`SELECT 1 FROM targets prior JOIN actions a ON a.id=prior.id
+    JOIN observations o ON o.op=a.op WHERE prior.platform=? AND prior.subject=?
+      AND prior.asset=? LIMIT 1`).get(t.platform,t.subject,t.asset)
+  return !seen
+}
+
 function targetDenial(db,host,id,mode) {
   const t = original(db,id)
   if (!t || t.mode!==mode) return 'TARGET_MISMATCH'
+  if (!historyAllows(db,t,'START')) return 'TARGET_MISMATCH'
   return denial(host,t.cmd,t.approval,t.digest,[t.subject])
 }
 
@@ -335,7 +381,7 @@ function register(db,key,approval,targets) {
         continue
       }
       // This fixture models only a cancelled queue entry or a stopped unsent final intent.
-      if (!original(db,prior)) throw Error('TRANSFER_BLOCKED')
+      if (!historyAllows(db,original(db,prior),'TRANSFER')) throw Error('TRANSFER_BLOCKED')
       const moved = db.prepare(`UPDATE guards SET owner=?
         WHERE platform='sample' AND subject=? AND asset=? AND owner=?
         AND EXISTS(SELECT 1 FROM targets t WHERE t.id=guards.owner AND t.version=?
@@ -374,12 +420,31 @@ function claim(db,id,version) {
   })
 }
 
+// Check initial and replayed stop results against the same durable evidence.
+function verifyStopResult(db,target) {
+  if (target.state==='PUBLISHED' && !db.prepare(`SELECT 1 FROM proofs p JOIN actions a USING(op)
+    WHERE a.id=? AND a.step='FINAL_SUBMIT' AND p.platform=? AND p.subject=?`)
+    .get(target.id,target.platform,target.subject)) throw Error('UNVERIFIED_STOP_RESULT')
+  const permit = decision(db,target.id,'HANDOFF')
+  if (target.state==='HANDOFF' || permit || target.handoff!==null) {
+    if (!permit || target.state!=='HANDOFF' || permit.value!==target.handoff ||
+        permit.version>target.version) throw Error('UNVERIFIED_HANDOFF')
+  }
+  if (target.state==='CANCELLED' && db.prepare('SELECT 1 FROM actions WHERE id=?').get(target.id))
+    throw Error('UNVERIFIED_CANCELLATION')
+}
+
 // This stop is serialized with the last check before handoff. Only the current
 // live controller can prove a reserved intent never crossed that boundary.
 function stopCurrent(db,id,version) {
   assert.ok(db instanceof Ledger && db.isTransaction && db.acquire())
-  if (!validVersion(version) || !original(db,id)) return false
-  const changed = db.prepare(`UPDATE targets SET stopped=1, version=version+1,
+  const target = original(db,id)
+  if (!validVersion(version) || !target) return false
+  const handoff = decision(db,id,'HANDOFF')
+  if (handoff && (target.handoff!==handoff.value || target.state!=='HANDOFF' ||
+      target.version<handoff.version)) return false
+  if (decision(db,id,'STOP')) return false
+  const updated = db.prepare(`UPDATE targets SET stopped=1, version=version+1,
     state=CASE
       WHEN state IN ('QUEUED','HANDOFF_PENDING') AND handoff IS NULL AND NOT EXISTS(SELECT 1 FROM actions WHERE id=targets.id)
         THEN 'CANCELLED'
@@ -388,9 +453,15 @@ function stopCurrent(db,id,version) {
       ) THEN CASE WHEN ?=1 AND EXISTS(SELECT 1 FROM live l JOIN actions a USING(op,id)
         WHERE l.id=targets.id AND a.step='FINAL_SUBMIT') THEN 'NOT_SENT' ELSE 'UNKNOWN' END
       ELSE state END
-    WHERE id=? AND version=? AND stopped=0`).run(currentTerm(db)?1:0,id,version).changes===1
+    WHERE id=? AND version=? AND stopped=0 RETURNING state`).get(currentTerm(db)?1:0,id,version)
+  const changed = !!updated
   if (changed && !db.prepare('SELECT 1 FROM targets WHERE id=? AND stopped=1 AND version=?')
     .get(id,version+1)) throw Error('INCOMPLETE_STOP')
+  if (changed) {
+    // RETURNING gives the transition chosen by this statement, before AFTER triggers.
+    recordDecision(db,id,'STOP',version+1,updated.state)
+    verifyStopResult(db,original(db,id))
+  }
   return changed
 }
 
@@ -418,7 +489,17 @@ function withdraw(db,key,approval,targets,subject) {
     if (old.withdrawn) return 'WITHDRAWN'
     const target = original(db,selected[0])
     if (!target || target.cmd!==key || target.subject!==subject) throw Error('MISSING_TARGET')
-    if (!target.stopped && !stopCurrent(db,target.id,target.version)) throw Error('VERSION_CONFLICT')
+    const recorded = decision(db,target.id,'STOP')
+    if (target.stopped) {
+      // In this single-step model only unresolved delivery can advance
+      // after stop. A higher version alone cannot turn handoff into cancellation.
+      const resolved = recorded && recorded.version<target.version &&
+        ((recorded.value==='IN_FLIGHT' && target.state==='UNKNOWN') ||
+         (['IN_FLIGHT','UNKNOWN'].includes(recorded.value) && target.state==='PUBLISHED'))
+      if (!recorded || recorded.version>target.version || (recorded.value!==target.state && !resolved))
+        throw Error('INCONSISTENT_STOP')
+      verifyStopResult(db,target)
+    } else if (!stopCurrent(db,target.id,target.version)) throw Error('VERSION_CONFLICT')
     return db.prepare('SELECT state FROM targets WHERE id=?').get(target.id).state
   })
 }
@@ -439,6 +520,7 @@ const {dispatch,beginHandoff} = (()=>{
         const t = original(db,id)
         if (!t || t.mode!==mode || t.version!==version || t.stopped || t.disputed) return false
         if (!db.prepare('SELECT 1 FROM guards WHERE owner=?').get(id)) return false
+        if (!historyAllows(db,t,'DELIVER')) return false
         if (mode==='HANDOFF') {
           if (t.state!=='HANDOFF' || t.handoff!==op) return false
         } else if (t.state!=='IN_FLIGHT' || !db.prepare(`SELECT 1 FROM live l
@@ -507,10 +589,12 @@ const {dispatch,beginHandoff} = (()=>{
   function beginHandoff(db,id,version,afterGrant=()=>{}) {
     const granted = admit(db,host=>{
       if (!canStart(version,3) || !allowedTarget(db,host,id,'HANDOFF')) return false
-      return db.prepare(`UPDATE targets SET state='HANDOFF',handoff='manual-'||id,version=version+1
+      const changed = db.prepare(`UPDATE targets SET state='HANDOFF',handoff='manual-'||id,version=version+1
         WHERE id=? AND version=? AND state='HANDOFF_PENDING' AND handoff IS NULL
           AND stopped=0 AND disputed=0 AND EXISTS(SELECT 1 FROM guards WHERE owner=targets.id)
           AND NOT EXISTS(SELECT 1 FROM actions WHERE id=targets.id)`).run(id,version).changes===1
+      if (changed) recordDecision(db,id,'HANDOFF',version+1,'manual-'+id)
+      return changed
     })
     if (!granted) return false
     return deliver(db,id,version+1,'HANDOFF','manual-'+id,afterGrant)
@@ -2009,6 +2093,282 @@ if (process.argv[2]==='--competitor') {
       assert.equal(hits(dir,'A'),1)
       db.close()
     }
+  })
+
+  // Recreate an older queue row without rewinding the append-only facts.
+  function rewindQueue(db,id,mode) {
+    db.prepare(`UPDATE targets SET state=?,version=0,stopped=0,disputed=0,handoff=NULL
+      WHERE id=?`).run(mode==='QUEUED'?'QUEUED':'HANDOFF_PENDING',id)
+    assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0)
+  }
+
+  function tryDelivery(db,id,mode,v) {
+    return mode==='HANDOFF' ? beginHandoff(db,id,v)
+      : claim(db,id,v) && dispatch(db,dirname(db.location()),id,v+1,true)
+  }
+
+  for (const mode of ['QUEUED','HANDOFF']) {
+    test('stale queue cannot undo a confirmed stop for '+mode,t=>{
+      const dir = fixture(t)
+      const db = start(dir)
+      const batch = [['A','one',mode],['B','two']]
+      seed(db,'r','a',batch)
+      assert.equal(withdraw(db,'r','a',batch,'one'),'CANCELLED')
+      rewindQueue(db,'A',mode)
+      db.close()
+      const next = start(dir)
+      assert.equal(tryDelivery(next,'A',mode,0),false)
+      assert.equal(next.prepare("SELECT count(*) AS n FROM actions WHERE id='A'").get().n,0)
+      assert.equal(decision(next,'A','HANDOFF'),undefined)
+      assert.equal(stop(next,'A',0),false)
+      assert.throws(()=>withdraw(next,'r','a',batch,'one'),/VERSION_CONFLICT/)
+      assert.deepEqual({...decision(next,'A','STOP')},{version:1,value:'CANCELLED'})
+      assert.ok(tryDelivery(next,'B','QUEUED',0))
+      assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[0,1])
+      assert.deepEqual(disclosures(dir,'A'),[])
+      next.close()
+    })
+
+    test('superseded target cannot use an older queue and guard for '+mode,t=>{
+      const dir = fixture(t)
+      const db = start(dir)
+      seed(db,'r','a',[['A','one',mode]])
+      assert.ok(stop(db,'A',0))
+      seed(db,'s','b',[['B','one','QUEUED',VIDEO,'A',1]])
+      assert.ok(tryDelivery(db,'B','QUEUED',0))
+      assert.ok(observe(db,'B',proof('B','one')))
+      db.exec("UPDATE guards SET owner='A'")
+      rewindQueue(db,'A',mode)
+      db.close()
+      const next = start(dir)
+      assert.equal(tryDelivery(next,'A',mode,0),false)
+      assert.equal(observe(next,'B',proof('B','one')),false)
+      assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[0,1])
+      assert.deepEqual(disclosures(dir,'A'),[])
+      next.close()
+      inspect(dir,'B','PUBLISHED')
+    })
+
+    test('historical evidence vetoes a cleared dispute for '+mode,t=>{
+      for (const point of ['ready','granted','transfer']) {
+        const dir = fixture(t)
+        const db = transferred(dir,mode)
+        const late = ()=>{
+          assert.equal(observe(db,'A',proof('A','one')),false)
+          assert.equal(pendingCount(db),0)
+          db.exec("UPDATE targets SET disputed=0,version=version-1 WHERE id='B'")
+        }
+        if (point==='granted') {
+          if (mode==='HANDOFF') assert.equal(beginHandoff(db,'B',0,late),false)
+          else {
+            assert.ok(claim(db,'B',0))
+            assert.equal(dispatch(db,dir,'B',1,true,late),false)
+          }
+        } else {
+          late()
+          recover(db)
+          if (point==='ready') assert.equal(tryDelivery(db,'B',mode,0),false)
+          else {
+            assert.ok(stop(db,'B',0))
+            assert.throws(()=>seed(db,'new','c',[['D','one',mode,VIDEO,'B',1]]),/TRANSFER_BLOCKED/)
+          }
+        }
+        assert.equal(db.prepare('SELECT count(*) AS n FROM observations').get().n,1)
+        assert.ok(tryDelivery(db,'C','QUEUED',0))
+        assert.deepEqual([hits(dir,'B'),hits(dir,'C')],[0,1])
+        assert.deepEqual(disclosures(dir,'B'),[])
+        db.close()
+      }
+    })
+  }
+
+  test('handoff fact survives lost projection before and after disclosure',t=>{
+    for (const delivered of [false,true]) {
+      const dir = fixture(t)
+      const db = start(dir)
+      seed(db,'r','a',[['A','one','HANDOFF']])
+      assert.equal(beginHandoff(db,'A',0,()=>{ if (!delivered) setTime(db,20) }),delivered)
+      rewindQueue(db,'A','HANDOFF')
+      db.close()
+      const next = start(dir)
+      // A new approval is possible even when the earlier one expired.
+      if (delivered) assert.equal(beginHandoff(next,'A',0),false)
+      assert.equal(stop(next,'A',0),false)
+      assert.deepEqual({...decision(next,'A','HANDOFF')},{version:1,value:'manual-A'})
+      next.exec("UPDATE targets SET state='CANCELLED',version=1,stopped=1 WHERE id='A'")
+      assert.throws(()=>withdraw(next,'r','a',[['A','one','HANDOFF']],'one'),/INCONSISTENT_STOP/)
+      const batch = [['B','one','QUEUED',VIDEO,'A',1]]
+      approve(next,'new','b',batch)
+      withHost(next,h=>h.exec("UPDATE approvals SET expires=30 WHERE cmd='new'"))
+      assert.throws(()=>register(next,'new','b',batch),/TRANSFER_BLOCKED/)
+      assert.equal(hits(dir,'B'),0)
+      assert.deepEqual(disclosures(dir,'A'),delivered?['manual-A']:[])
+      next.close()
+    }
+  })
+
+  test('a projected cancellation alone cannot transfer an unissued stop',t=>{
+    const dir = fixture(t)
+    const db = start(dir)
+    seed(db,'old','a',[['A','one']])
+    db.exec("UPDATE targets SET state='CANCELLED',stopped=1,version=1")
+    assert.throws(()=>seed(db,'new','b',[['B','one','QUEUED',VIDEO,'A',1]]),/TRANSFER_BLOCKED/)
+    assert.equal(db.prepare('SELECT owner FROM guards').get().owner,'A')
+    db.close()
+  })
+
+  test('independent queue restrictions still veto without historical evidence',t=>{
+    const dir = fixture(t)
+    const db = start(dir)
+    seed(db,'r','a',[['A','one'],['B','two'],['C','three','HANDOFF'],['D','four'],['F','five']])
+    assert.ok(stop(db,'A',0))
+    db.exec(`UPDATE targets SET disputed=1 WHERE id IN ('A','B');
+      UPDATE targets SET state='HANDOFF',handoff='manual-C' WHERE id='C';
+      UPDATE targets SET state='UNKNOWN' WHERE id='F';
+      UPDATE targets SET stopped=1 WHERE id='D'`)
+    assert.throws(()=>seed(db,'other','b',[['E','one','QUEUED',VIDEO,'A',1]]),/TRANSFER_BLOCKED/)
+    assert.equal(claim(db,'B',0),false)
+    assert.equal(beginHandoff(db,'C',0),false)
+    assert.equal(stop(db,'D',0),false)
+    assert.equal(claim(db,'F',0),false)
+    db.close()
+  })
+
+  test('decision write must commit with its matching projection',t=>{
+    for (const kind of ['STOP','HANDOFF']) for (const fault of ['skip','shift','full']) {
+      const dir = fixture(t)
+      const db = start(dir)
+      seed(db,'r','a',[['A','one','HANDOFF']])
+      if (fault==='full') limitPages(db,'INSERT ON decisions')
+      else db.exec(fault==='skip'?
+        'CREATE TEMP TRIGGER skip BEFORE INSERT ON decisions BEGIN SELECT RAISE(IGNORE); END':
+        "CREATE TEMP TRIGGER shift AFTER INSERT ON decisions BEGIN UPDATE decisions SET value='other'; END")
+      const act = conn=>kind==='STOP'?stop(conn,'A',0):beginHandoff(conn,'A',0)
+      assert.throws(()=>act(db),fault==='full'?{errcode:13}:/INCOMPLETE_DECISION/)
+      assert.equal(decision(db,'A',kind),undefined)
+      db.close()
+      inspect(dir,'A','HANDOFF_PENDING')
+      assert.deepEqual(disclosures(dir,'A'),[])
+      const next = start(dir)
+      assert.ok(act(next))
+      assert.equal(decision(next,'A',kind).version,1)
+      assert.deepEqual(disclosures(dir,'A'),kind==='STOP'?[]:['manual-A'])
+      next.close()
+    }
+  })
+
+  test('final delivery requires the same handoff fact after its commit',t=>{
+    const dir = fixture(t)
+    const db = start(dir)
+    seed(db,'r','a',[['A','one','HANDOFF']])
+    assert.equal(beginHandoff(db,'A',0,()=>db.exec("UPDATE decisions SET value='other'")),false)
+    assert.deepEqual(disclosures(dir,'A'),[])
+    assert.equal(stop(db,'A',1),false)
+    db.close()
+  })
+
+  test('stop and receipt failures keep separate holds through recovery',t=>{
+    for (const first of ['receipt','revoke']) for (const mode of ['QUEUED','HANDOFF']) {
+      const dir = fixture(t)
+      const db = transferred(dir,mode)
+      const row = {id:'A',...proof('A','one')}
+      withProducer(dir,p=>p.exec(`CREATE TRIGGER skip BEFORE DELETE ON outbox
+        BEGIN SELECT RAISE(IGNORE); END`))
+      assert.throws(()=>stageReceipt(dir,row),/SOURCE_NOT_ACKNOWLEDGED/)
+      assert.throws(()=>revoke(dir,'next','one',h=>limitPages(h,'INSERT ON revoked')),{errcode:13})
+      db.close()
+      withProducer(dir,p=>p.exec('DROP TRIGGER skip'))
+      const retry = ()=>revoke(dir,'next','one')
+      if (first==='receipt') syncSource(dir)
+      else retry()
+      assert.equal(liveEpoch(dir),null)
+      const next = start(dir)
+      assert.equal(tryDelivery(next,'C','QUEUED',0),false)
+      if (first==='receipt') retry()
+      else syncSource(dir)
+      recover(next)
+      assert.ok(liveEpoch(dir))
+      assert.equal(withHost(next,h=>revoked(h,'next','one')),true)
+      assert.equal(pendingCount(next),0)
+      assert.equal(next.prepare('SELECT count(*) AS n FROM observations').get().n,1)
+      assert.equal(next.prepare("SELECT disputed FROM targets WHERE id='B'").get().disputed,1)
+      assert.equal(tryDelivery(next,'B',mode,1),false)
+      assert.ok(tryDelivery(next,'C','QUEUED',0))
+      assert.deepEqual([hits(dir,'B'),hits(dir,'C')],[0,1])
+      assert.deepEqual(disclosures(dir,'B'),[])
+      next.close()
+    }
+  })
+
+  test('successor alone blocks an older owner even without its stop fact',t=>{
+    const dir = fixture(t)
+    const db = start(dir)
+    seed(db,'r','a',[['A','one']])
+    assert.ok(stop(db,'A',0))
+    seed(db,'next','b',[['B','one','QUEUED',VIDEO,'A',1]])
+    // Check the unique edge without an independent published observation.
+    db.exec("UPDATE guards SET owner='A'")
+    assert.throws(()=>seed(db,'third','c',[['C','one','QUEUED',VIDEO,'A',1]]),/TRANSFER_BLOCKED/)
+    // Isolate the successor check from the independent STOP and receipt vetoes.
+    db.exec("DELETE FROM decisions WHERE id='A'")
+    rewindQueue(db,'A','QUEUED')
+    assert.equal(claim(db,'A',0),false)
+    assert.equal(claim(db,'B',0),false)
+    db.exec("UPDATE guards SET owner='B'")
+    assert.ok(tryDelivery(db,'B','QUEUED',0))
+    db.close()
+    assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[0,1])
+  })
+
+  test('stop replay distinguishes later evidence from false cancellation',t=>{
+    const dir = fixture(t)
+    const db = start(dir)
+    const batch = [['A','one','HANDOFF'],['B','two']]
+    seed(db,'r','a',batch)
+    const repeat = subject=>withdraw(db,'r','a',batch,subject)
+    assert.ok(beginHandoff(db,'A',0))
+    assert.equal(repeat('one'),'HANDOFF')
+    db.exec("UPDATE targets SET state='CANCELLED',version=version+1 WHERE id='A'")
+    assert.throws(()=>repeat('one'),/INCONSISTENT_STOP/)
+    assert.ok(tryDelivery(db,'B','QUEUED',0))
+    assert.equal(repeat('two'),'IN_FLIGHT')
+    recover(db)
+    assert.equal(repeat('two'),'UNKNOWN')
+    db.exec("UPDATE targets SET state='PUBLISHED' WHERE id='B'")
+    assert.throws(()=>repeat('two'),/UNVERIFIED_STOP_RESULT/)
+    db.exec("UPDATE targets SET state='UNKNOWN' WHERE id='B'")
+    assert.ok(observe(db,'B',proof('B','two')))
+    assert.equal(repeat('two'),'PUBLISHED')
+    assert.equal(hits(dir,'B'),1)
+    assert.deepEqual(disclosures(dir,'A'),['manual-A'])
+    db.close()
+  })
+
+  test('first stop cannot certify an unsupported or rewritten result',t=>{
+    const dir = fixture(t)
+    const db = start(dir)
+    const batch = [['A','one'],['B','two']]
+    seed(db,'r','a',batch)
+    const cancel = ()=>withdraw(db,'r','a',batch,'one')
+    db.exec("UPDATE targets SET state='PUBLISHED' WHERE id='A'")
+    assert.throws(cancel,/UNVERIFIED_STOP_RESULT/)
+    assert.equal(decision(db,'A','STOP'),undefined)
+    db.exec("UPDATE targets SET state='HANDOFF' WHERE id='A'")
+    assert.throws(cancel,/UNVERIFIED_HANDOFF/)
+    rewindQueue(db,'A','QUEUED')
+    db.exec(`CREATE TEMP TRIGGER rewrite AFTER UPDATE OF stopped ON targets
+      BEGIN UPDATE targets SET state='UNKNOWN' WHERE id=NEW.id; END`)
+    assert.throws(cancel,/INCOMPLETE_DECISION/)
+    assert.equal(decision(db,'A','STOP'),undefined)
+    inspect(dir,'A','QUEUED')
+    db.exec('DROP TRIGGER rewrite')
+    assert.equal(cancel(),'CANCELLED')
+    assert.ok(tryDelivery(db,'B','QUEUED',0))
+    db.exec("UPDATE targets SET state='CANCELLED' WHERE id='B'")
+    assert.throws(()=>withdraw(db,'r','a',batch,'two'),/UNVERIFIED_CANCELLATION/)
+    assert.equal(decision(db,'B','STOP'),undefined)
+    assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[0,1])
+    db.close()
   })
 
   // An actual worker process is already alive before the host changes. A
