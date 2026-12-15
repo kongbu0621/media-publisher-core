@@ -47,9 +47,12 @@ function open(dir) {
 // The host outlives its workers. A cold host starts with no continuity for
 // earlier approvals. The epoch is a synthetic instance label, not a credential.
 const hosts = new Map()
+// Test double for a sender that owns each unacknowledged offer independently
+// of the worker and host. Losing contact is different from an empty backlog.
+const offers = new Map()
 function liveEpoch(dir) {
   const instance = hosts.get(dir)
-  return instance && !instance.pending.size && instance.ready ? instance.epoch : null
+  return instance && !instance.pending.size && instance.ready && offers.get(dir)?.size===0 ? instance.epoch : null
 }
 
 // A synthetic upstream journal, outside the host's failure domain in the
@@ -62,7 +65,9 @@ const receiptColumns = `(
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'publish-contract-'))
   hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
+  offers.set(dir,new Map())
   t.after(() => {
+    offers.delete(dir)
     hosts.delete(dir)
     suspended.delete(dir)
     rmSync(dir, { recursive: true, force: true })
@@ -93,6 +98,10 @@ function fixture(t) {
       prior TEXT REFERENCES targets(id), disputed INTEGER NOT NULL DEFAULT 0, handoff TEXT UNIQUE,
       UNIQUE(cmd,platform,subject), UNIQUE(id,platform,subject,asset)
     ) STRICT;
+    -- One ordinary video history, no forks. A lost or stale guard cannot
+    -- authorize a new root or a second successor of an earlier owner.
+    CREATE UNIQUE INDEX one_root ON targets(platform,subject,asset) WHERE prior IS NULL;
+    CREATE UNIQUE INDEX one_successor ON targets(prior) WHERE prior IS NOT NULL;
     CREATE TABLE guards(
       platform TEXT NOT NULL, subject TEXT NOT NULL, asset TEXT NOT NULL,
       owner TEXT NOT NULL, PRIMARY KEY(platform,subject,asset),
@@ -179,9 +188,33 @@ function request(key,approval,targets) {
 }
 
 function existing(db,key,digest) {
-  const command = db.prepare('SELECT digest,withdrawn FROM commands WHERE id=?').get(key)
+  const command = db.prepare('SELECT digest,withdrawn,payload,approval FROM commands WHERE id=?').get(key)
   if (command && command.digest!==digest) throw Error('ID_CONFLICT')
+  if (command && (sha256(command.payload)!==command.digest ||
+      JSON.parse(command.payload)[0]!==command.approval)) throw Error('BINDING_MISMATCH')
   return command
+}
+
+// A successful statement is not a business acknowledgement. Verify the
+// expected postcondition inside the transaction before reporting success.
+function verifyCommand(db,key,approval,digest,payload,withdrawn) {
+  const written = existing(db,key,digest)
+  if (!written || written.withdrawn!==withdrawn || written.payload!==payload ||
+      written.approval!==approval) throw Error('INCOMPLETE_COMMAND')
+}
+
+function verifyBatch(db,key,rows) {
+  const saved = db.prepare(`SELECT t.*,g.owner FROM targets t LEFT JOIN guards g
+    ON g.platform=t.platform AND g.subject=t.subject AND g.asset=t.asset WHERE t.cmd=?`).all(key)
+  const byId = new Map(saved.map(t=>[t.id,t]))
+  if (byId.size!==rows.length) throw Error('INCOMPLETE_BATCH')
+  for (const [id,subject,mode,asset,prior] of rows) {
+    const t = byId.get(id)
+    if (!t || t.owner!==id || t.platform!=='sample' || t.subject!==subject ||
+        t.asset!==asset || t.prior!==prior || t.version!==0 || t.stopped || t.disputed ||
+        t.handoff!==null || t.state!==(mode==='QUEUED'?'QUEUED':'HANDOFF_PENDING'))
+      throw Error('INCOMPLETE_BATCH')
+  }
 }
 
 // Only test setup issues approvals. No engine operation can create one.
@@ -293,8 +326,10 @@ function register(db,key,approval,targets) {
     if (reason) throw Error(reason)
     db.prepare('INSERT INTO commands VALUES(?,?,?,?,0)').run(key,approval,digest,payload)
     for (const [id,subject,mode,asset,prior,expected] of rows) {
-      db.prepare('INSERT INTO targets(id,cmd,platform,subject,asset,state,prior) VALUES(?,?,?,?,?,?,?)')
+      const added = db.prepare(`INSERT INTO targets(id,cmd,platform,subject,asset,state,prior)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
         .run(id,key,'sample',subject,asset,mode==='HANDOFF'?'HANDOFF_PENDING':mode,prior)
+      if (added.changes!==1) throw Error(prior===null?'REGISTRATION_CONFLICT':'TRANSFER_BLOCKED')
       if (prior===null) {
         db.prepare('INSERT INTO guards VALUES(?,?,?,?)').run('sample',subject,asset,id)
         continue
@@ -312,6 +347,8 @@ function register(db,key,approval,targets) {
         .run(id,subject,asset,prior,expected)
       if (!moved.changes) throw Error('TRANSFER_BLOCKED')
     }
+    verifyCommand(db,key,approval,digest,payload,0)
+    verifyBatch(db,key,rows)
     return 'created'
   })
 }
@@ -329,6 +366,10 @@ function claim(db,id,version) {
     const op = 'op-'+id
     db.prepare('INSERT INTO actions VALUES(?,?,?,?,?,?)').run(op,id,'FINAL_SUBMIT',0,0,1)
     db.prepare('INSERT INTO live VALUES(?,?,?)').run(id,op,version+1)
+    if (!db.prepare(`SELECT 1 FROM live l JOIN actions a USING(id,op) JOIN targets t USING(id)
+      WHERE l.id=? AND l.op=? AND l.version=? AND t.version=l.version
+        AND t.state='IN_FLIGHT' AND a.step='FINAL_SUBMIT'`).get(id,op,version+1))
+      throw Error('INCOMPLETE_CLAIM')
     return true
   })
 }
@@ -338,7 +379,7 @@ function claim(db,id,version) {
 function stopCurrent(db,id,version) {
   assert.ok(db instanceof Ledger && db.isTransaction && db.acquire())
   if (!validVersion(version) || !original(db,id)) return false
-  return db.prepare(`UPDATE targets SET stopped=1, version=version+1,
+  const changed = db.prepare(`UPDATE targets SET stopped=1, version=version+1,
     state=CASE
       WHEN state IN ('QUEUED','HANDOFF_PENDING') AND handoff IS NULL AND NOT EXISTS(SELECT 1 FROM actions WHERE id=targets.id)
         THEN 'CANCELLED'
@@ -348,6 +389,9 @@ function stopCurrent(db,id,version) {
         WHERE l.id=targets.id AND a.step='FINAL_SUBMIT') THEN 'NOT_SENT' ELSE 'UNKNOWN' END
       ELSE state END
     WHERE id=? AND version=? AND stopped=0`).run(currentTerm(db)?1:0,id,version).changes===1
+  if (changed && !db.prepare('SELECT 1 FROM targets WHERE id=? AND stopped=1 AND version=?')
+    .get(id,version+1)) throw Error('INCOMPLETE_STOP')
+  return changed
 }
 
 function stop(db,id,version) {
@@ -368,6 +412,7 @@ function withdraw(db,key,approval,targets,subject) {
     const old = existing(db,key,digest)
     if (!old) {
       db.prepare('INSERT INTO commands VALUES(?,?,?,?,1)').run(key,approval,digest,payload)
+      verifyCommand(db,key,approval,digest,payload,1)
       return 'WITHDRAWN'
     }
     if (old.withdrawn) return 'WITHDRAWN'
@@ -511,11 +556,16 @@ function inboxRows(host) {
 function retainSource(dir,row) {
   const receipt = envelope(row)
   if (!receipt) throw Error('INVALID_RECEIPT')
+  const sender = offers.get(dir)
+  if (!sender) throw Error('SOURCE_UNAVAILABLE')
+  sender.set(receipt.digest,receipt)
   withProducer(dir,p=>sqlTransaction(p,()=>{
     p.prepare('INSERT INTO outbox VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(digest) DO NOTHING')
       .run(...Object.values(receipt))
     stored(p.prepare('SELECT * FROM outbox WHERE digest=?').get(receipt.digest))
   }))
+  // The sender retains the exact offer on BUSY, rollback or unknown commit.
+  sender.delete(receipt.digest)
   return receipt
 }
 
@@ -558,6 +608,9 @@ function stageReceipt(dir,row,beforeWrite) {
 function syncSource(dir) {
   const instance = hosts.get(dir)
   instance.ready = false
+  const sender = offers.get(dir)
+  if (!sender) throw Error('SOURCE_UNAVAILABLE')
+  for (const row of [...sender.values()]) retainSource(dir,row)
   for (const row of sourceRows(dir)) acceptRetained(dir,row)
   if (sourceRows(dir).length) throw Error('SOURCE_NOT_DRAINED')
   instance.ready = true
@@ -577,7 +630,7 @@ function observe(db,id,input) {
   if (!receipt) return false
   if (isMainThread) stageReceipt(dirname(db.location()),receipt)
   else {
-    retainSource(dirname(db.location()),receipt)
+    if (!askHost('retain',receipt)) throw Error('SOURCE_UNAVAILABLE')
     exitAt('retained')
     if (!askHost('receipt',receipt)) throw Error('RECEIPT_NOT_STAGED')
   }
@@ -626,6 +679,7 @@ function consumeReceipt(db,input) {
     const result = recordReceipt()
     const recorded = db.prepare(`SELECT t.disputed FROM observations o JOIN actions a USING(op)
       JOIN targets t ON t.id=a.id LEFT JOIN proofs p ON p.op=o.op AND p.work=o.work
+        AND p.platform=t.platform AND p.subject=t.subject
       WHERE o.op=? AND o.work=? AND t.id=? AND t.platform=? AND t.subject=?
         AND (t.disputed=1 OR (t.state='PUBLISHED' AND p.op IS NOT NULL))`)
       .get(op,work,id,platform,subject)
@@ -710,7 +764,10 @@ function revoke(dir,key,subject,beforeWrite=()=>{}) {
       throw Error('INVALID_REVOCATION')
     }
     beforeWrite(host)
-    sqlTransaction(host,()=>host.prepare('INSERT INTO revoked VALUES(?,?) ON CONFLICT DO NOTHING').run(key,subject))
+    sqlTransaction(host,()=>{
+      host.prepare('INSERT INTO revoked VALUES(?,?) ON CONFLICT DO NOTHING').run(key,subject)
+      if (!revoked(host,key,subject)) throw Error('INCOMPLETE_REVOCATION')
+    })
     instance.pending.delete(scope)
   } finally {
     host.close()
@@ -822,6 +879,12 @@ async function child(dir,id,point='normal',atBarrier=()=>{},replyMode='normal') 
       trace.push(kind)
       // Receipt ingress runs outside both decision locks. A continuity
       // check only reads memory and never waits on either database.
+      // The parent also plays the independent upstream sender. If a worker
+      // exits on a storage error, the unacknowledged offer is still known.
+      if (kind==='retain') {
+        retainSource(dir,stored(payload))
+        return proc.send({seq,allow:true})
+      }
       if (kind==='receipt') {
         acceptRetained(dir,payload)
         return proc.send({seq,allow:true})
@@ -980,7 +1043,7 @@ if (process.argv[2]==='--competitor') {
     seed(db,'r','a',original)
     assert.ok(stop(db,'A',0))
     inspect(dir,'A','CANCELLED')
-    assert.throws(()=>seed(db,'occupied','a-occupied',[['B','one']]),/UNIQUE.*guards/)
+    assert.throws(()=>seed(db,'occupied','a-occupied',[['B','one']]),/REGISTRATION_CONFLICT/)
     assert.throws(()=>seed(db,'stale','a-stale',[['B','one','QUEUED',VIDEO,'A',0]]),/TRANSFER_BLOCKED/)
     assert.equal(seed(db,'r2','a2',[['B','one','QUEUED',VIDEO,'A',1]]),'created')
     assert.equal(withdraw(db,'r','a',original,'one'),'CANCELLED')
@@ -1770,6 +1833,184 @@ if (process.argv[2]==='--competitor') {
     }
   })
 
+  for (const mode of ['QUEUED','HANDOFF']) {
+    test('sender holds failed first write for '+mode,t=>{
+      for (const fault of ['busy','omit','rollback']) {
+        const dir = fixture(t)
+        const db = transferred(dir,mode)
+        const input = proof('A','one')
+        withProducer(dir,p=>{
+          if (fault==='busy') p.exec('BEGIN IMMEDIATE')
+          else p.exec(`CREATE TRIGGER fail BEFORE INSERT ON outbox BEGIN SELECT RAISE(`+
+            (fault==='omit'?'IGNORE':"ROLLBACK,'ROLLBACK_OFFER'")+'); END')
+          assert.throws(()=>observe(db,'A',input),({busy:{errcode:5},
+            omit:/RECEIPT_INTEGRITY/,rollback:/ROLLBACK_OFFER/})[fault])
+          assert.equal(liveEpoch(dir),null)
+          assert.equal(pendingCount(db),0)
+          if (fault==='busy') p.exec('ROLLBACK')
+          else p.exec('DROP TRIGGER fail')
+        })
+        input.work = 'changed'
+        recover(db)
+        assert.equal(mode==='HANDOFF'?beginHandoff(db,'B',0):claim(db,'B',0),false)
+        assert.equal(sourceRows(dir).length,0)
+        stageReceipt(dir,{id:'A',...proof('A','one'),work:'different'})
+        assert.equal(liveEpoch(dir),null)
+        db.close()
+        hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
+        syncSource(dir)
+        const next = start(dir)
+        assert.deepEqual(next.prepare('SELECT work FROM observations ORDER BY work').all()
+          .map(o=>o.work),['different','work-A'])
+        assert.equal(next.prepare("SELECT disputed FROM targets WHERE id='B'").get().disputed,1)
+        assert.ok(liveEpoch(dir))
+        assert.equal(hits(dir,'B'),0)
+        assert.deepEqual(disclosures(dir,'B'),[])
+        next.close()
+      }
+    })
+
+    test('ownership history survives a missing or stale guard for '+mode,t=>{
+      for (const damage of ['missing','stale']) {
+        const dir = fixture(t)
+        const db = start(dir)
+        seed(db,'old','a',[['A','one']])
+        assert.ok(stop(db,'A',0))
+        seed(db,'now','b',[['B','one','QUEUED',VIDEO,'A',1]])
+        assert.ok(claim(db,'B',0))
+        assert.ok(dispatch(db,dir,'B',1,true))
+        assert.ok(observe(db,'B',proof('B','one')))
+        const missing = damage==='missing'
+        db.exec(missing?'DELETE FROM guards':"UPDATE guards SET owner='A'")
+        assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0)
+        db.close()
+        const next = start(dir)
+        const target = ['C','one',mode,VIDEO,...(missing?[]:['A',1])]
+        assert.throws(()=>seed(next,'new','c',[target]),missing?/REGISTRATION_CONFLICT/:/TRANSFER_BLOCKED/)
+        assert.equal(next.prepare("SELECT 1 FROM commands WHERE id='new'").get(),undefined)
+        assert.equal(mode==='HANDOFF'?beginHandoff(next,'C',0):claim(next,'C',0),false)
+        seed(next,'other','d',[['D','two']])
+        assert.ok(claim(next,'D',0))
+        assert.ok(dispatch(next,dir,'D',1,true))
+        assert.deepEqual(['B','C','D'].map(id=>hits(dir,id)),[1,0,1])
+        assert.deepEqual(disclosures(dir,'C'),[])
+        next.close()
+      }
+    })
+
+    test('verified host stop and early withdrawal for '+mode,t=>{
+      const dir = fixture(t)
+      const db = start(dir)
+      const batch = [['A','one',mode],['B','two']]
+      approve(db,'r','a',batch)
+      assert.throws(()=>revoke(dir,'r','one',h=>h.exec(`CREATE TEMP TRIGGER skip BEFORE INSERT ON revoked
+        BEGIN SELECT RAISE(IGNORE); END`)),/INCOMPLETE_REVOCATION/)
+      assert.equal(liveEpoch(dir),null)
+      revoke(dir,'r','two')
+      assert.throws(()=>register(db,'r','a',batch),/HOST_UNAVAILABLE/)
+      revoke(dir,'r','one')
+      revoke(dir,'r','one')
+      assert.ok(liveEpoch(dir))
+      db.exec(`CREATE TEMP TRIGGER skip BEFORE INSERT ON commands BEGIN SELECT RAISE(IGNORE); END`)
+      assert.throws(()=>withdraw(db,'r','a',batch,'one'),/INCOMPLETE_COMMAND/)
+      db.close()
+      const next = start(dir)
+      assert.throws(()=>register(next,'r','a',batch),/REVOKED/)
+      assert.equal(withdraw(next,'r','a',batch,'one'),'WITHDRAWN')
+      assert.equal(register(next,'r','a',batch),'WITHDRAWN')
+      assert.equal(next.prepare('SELECT count(*) AS n FROM targets').get().n,0)
+      next.close()
+    })
+
+    test('verified whole registration for '+mode,t=>{
+      for (const change of [
+        "BEFORE INSERT ON guards WHEN NEW.owner='D' BEGIN SELECT RAISE(IGNORE); END",
+        "AFTER INSERT ON guards WHEN NEW.owner='D' BEGIN DELETE FROM guards WHERE owner='B'; END",
+        "AFTER INSERT ON guards WHEN NEW.owner='D' BEGIN UPDATE commands SET withdrawn=1 WHERE id='new'; END",
+        "AFTER INSERT ON guards WHEN NEW.owner='D' BEGIN UPDATE targets SET stopped=1 WHERE id='B'; END",
+      ]) {
+        const dir = fixture(t)
+        const db = start(dir)
+        seed(db,'old','a',[['A','one']])
+        assert.ok(stop(db,'A',0))
+        const batch = [['B','one',mode,VIDEO,'A',1],['D','two']]
+        approve(db,'new','b',batch)
+        db.exec('CREATE TEMP TRIGGER inject '+change)
+        assert.throws(()=>register(db,'new','b',batch),/INCOMPLETE_BATCH|INCOMPLETE_COMMAND/)
+        assert.equal(db.prepare('SELECT owner FROM guards').get().owner,'A')
+        for (const table of ['commands','targets','guards'])
+          assert.equal(db.prepare('SELECT count(*) AS n FROM '+table).get().n,1)
+        db.exec('DROP TRIGGER inject')
+        assert.equal(register(db,'new','b',batch),'created')
+        assert.equal(register(db,'new','b',batch),'replayed')
+        assert.ok(mode==='HANDOFF'?beginHandoff(db,'B',0):claim(db,'B',0)&&dispatch(db,dir,'B',1,true))
+        db.close()
+      }
+    })
+  }
+
+  test('sender outlives a worker failing its first journal write',async t=>{
+    const dir = fixture(t)
+    const db = start(dir)
+    seed(db,'old','a',[['A','one']])
+    db.close()
+    const writer = new DatabaseSync(join(dir,'producer.db'))
+    try {
+      writer.exec('BEGIN IMMEDIATE')
+      await assert.rejects(child(dir,'A'),{errcode:5})
+    } finally { writer.close() }
+    assert.equal(liveEpoch(dir),null)
+    assert.equal(sourceRows(dir).length,0)
+    hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
+    const sender = offers.get(dir)
+    offers.delete(dir)
+    assert.throws(()=>syncSource(dir),/SOURCE_UNAVAILABLE/)
+    assert.equal(liveEpoch(dir),null)
+    offers.set(dir,sender)
+    syncSource(dir)
+    await child(dir,'A')
+    inspect(dir,'A','PUBLISHED')
+    assert.equal(hits(dir,'A'),1)
+  })
+
+  test('verified claim and stop reject incomplete writes',t=>{
+    for (const table of ['actions','live']) {
+      const dir = fixture(t)
+      const db = start(dir)
+      seed(db,'r','a',[['A','one']])
+      db.exec('CREATE TEMP TRIGGER skip BEFORE INSERT ON '+table+' BEGIN SELECT RAISE(IGNORE); END')
+      assert.throws(()=>claim(db,'A',0),/INCOMPLETE_CLAIM/)
+      inspect(dir,'A','QUEUED')
+      db.exec(`DROP TRIGGER skip; CREATE TEMP TRIGGER undo AFTER UPDATE OF stopped ON targets
+        BEGIN UPDATE targets SET stopped=0 WHERE id=NEW.id; END`)
+      assert.throws(()=>stop(db,'A',0),/INCOMPLETE_STOP/)
+      inspect(dir,'A','QUEUED')
+      db.exec('DROP TRIGGER undo')
+      assert.ok(stop(db,'A',0))
+      db.close()
+    }
+  })
+
+  test('verified proof must retain platform and subject through commit',t=>{
+    for (const column of ['platform','subject']) {
+      const dir = fixture(t)
+      const db = start(dir)
+      seed(db,'r','a',[['A','one']])
+      assert.ok(claim(db,'A',0))
+      assert.ok(dispatch(db,dir,'A',1,true))
+      db.exec('CREATE TEMP TRIGGER drift AFTER INSERT ON proofs BEGIN UPDATE proofs SET '+column+"='other'; END")
+      assert.throws(()=>observe(db,'A',proof('A','one')),/INCOMPLETE_RECEIPT/)
+      assert.equal(pendingCount(db),1)
+      inspect(dir,'A','IN_FLIGHT')
+      db.exec('DROP TRIGGER drift')
+      recover(db)
+      inspect(dir,'A','PUBLISHED')
+      assert.equal(pendingCount(db),0)
+      assert.equal(hits(dir,'A'),1)
+      db.close()
+    }
+  })
+
   // An actual worker process is already alive before the host changes. A
   // barrier is outside the engine transaction and never counts as a check.
   for (const mode of ['auto','manual']) {
@@ -2538,7 +2779,7 @@ if (process.argv[2]==='--competitor') {
   test('a conflict on the last target rolls back the entire new command', t => {
     const db = start(fixture(t))
     seed(db,'r','a',[['A','one']])
-    assert.throws(()=>seed(db,'r3','a3',[['B','two'],['C','one']]),/UNIQUE.*guards/)
+    assert.throws(()=>seed(db,'r3','a3',[['B','two'],['C','one']]),/REGISTRATION_CONFLICT/)
     for (const table of ['commands','targets','guards'])
       assert.equal(db.prepare('SELECT count(*) AS n FROM '+table).get().n,1)
     assert.throws(()=>register(db,'r3','a3',[['B','two']]),/UNBOUND_APPROVAL/)
@@ -2662,7 +2903,7 @@ if (process.argv[2]==='--competitor') {
     assert.ok(stop(db,'A',1))
     const next = ['B','one','QUEUED',VIDEO,'A',2]
     assert.throws(()=>seed(db,'stale','a-stale',[[...next.slice(0,5),1]]),/TRANSFER_BLOCKED/)
-    assert.throws(()=>seed(db,'conflict','a-conflict',[next,['C','two']]),/UNIQUE.*guards/)
+    assert.throws(()=>seed(db,'conflict','a-conflict',[next,['C','two']]),/REGISTRATION_CONFLICT/)
     assert.equal(db.prepare("SELECT owner FROM guards WHERE subject='one'").get().owner,'A')
     assert.equal(seed(db,'r2','a2',[next]),'created')
     assert.equal(register(db,'r2','a2',[next]),'replayed')
