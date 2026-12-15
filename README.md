@@ -4,7 +4,13 @@
 
 把一份已审阅的计划拆成独立目标，按账号记录每次提交、平台回执和恢复依据。工作进程重启后仍能区分已发布、等待审核和结果未知。
 
-当前版本为 v0.1 设计草案，尚未交付可运行的软件。
+P0a 实现可运行的双目标本地预演。`plan` 生成只读的 `PreviewPlan/v1`，带有 `LOCAL_ONLY` 标记。它没有批准、登记、平台写入或恢复接口，不能用作后续的正式 Plan/v1。文档中的完整发布生命周期属于后续阶段。
+
+## 运行预演测试
+
+Node.js 24。预发布开发时将 [media-platform-specs](https://github.com/kongbu0621/media-platform-specs/tree/b44d5bc45d808e41d3d72c4216795d0990f833e2) 放在相邻同名目录，先在规格库运行 `npm ci` 和 `npm run build`，再回本仓运行 `npm ci`、`npm test`、`npm pack`。使用分发包时同时安装两个 tgz，规格库为准确版本的 peer dependency。
+
+`simulatedTargets()` 给出两组虚构的规则、入口和能力。为各目标提供最后采用的 `fields` 与可选的独立 `cover`，传入同一份受检视频、目标数组和 UTC 毫秒时间 `asOf`。见[完整示例](test/preview.test.mjs)。同一平台与稳定主体不可重复。可仅预览上传，或预览上传后立即提交。定时、独立重发和分步接续尚未接入。`comparePreview` 只比较新旧预演语义，任何判断都不授予发布权限。
 
 ## 职责范围
 

@@ -1,0 +1,31 @@
+{
+  "name": "@kongbu0621/media-publisher-core",
+  "version": "0.1.0-alpha.1",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3",
+    "@kongbu0621/media-platform-specs": "file:../media-platform-specs"
+  },
+  "peerDependencies": {
+    "@kongbu0621/media-platform-specs": "0.1.0-alpha.1"
+  }
+}
