@@ -70,6 +70,10 @@ function fixture(t) {
       starts INTEGER NOT NULL,expires INTEGER NOT NULL,epoch TEXT NOT NULL,payload TEXT NOT NULL) STRICT;
     CREATE TABLE clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1), tick INTEGER, high INTEGER NOT NULL) STRICT;
     INSERT INTO clock VALUES(1,10,10);
+    CREATE TABLE pending_receipts(
+      id TEXT, op TEXT, platform TEXT, subject TEXT, work TEXT,
+      PRIMARY KEY(platform,subject,op,work,id)
+    ) STRICT;
     CREATE TABLE revoked(cmd TEXT,subject TEXT, PRIMARY KEY(cmd,subject)) STRICT;`)
   host.close()
   const db = open(dir)
@@ -231,6 +235,8 @@ function denial(host,key,approval,digest,subjects) {
   const clock = host.prepare('SELECT tick FROM clock WHERE tick>=high').get()
   if (!clock || !(binding.starts<=clock.tick && clock.tick<binding.expires)) return 'INACTIVE'
   if (subjects.some(subject=>revoked(host,key,subject))) return 'REVOKED'
+  const pending = host.prepare("SELECT 1 FROM pending_receipts WHERE platform='sample' AND subject=? LIMIT 1")
+  if (subjects.some(subject=>pending.get(subject))) return 'PENDING_EVIDENCE'
   return null
 }
 
@@ -262,7 +268,8 @@ const validVersion = v => Number.isSafeInteger(v) && v>=0 && v<Number.MAX_SAFE_I
 
 // Bound the remaining increments in this single-step fixture. A submission
 // can still need a stop, recovery, receipt and dispute after the claim.
-// A handoff can still be stopped after grant.
+// A handoff can still be stopped and a predecessor's late receipt can
+// dispute the transferred work even after that stop.
 const canStart = (v,remaining) => validVersion(v) && v<=Number.MAX_SAFE_INTEGER-remaining
 
 function register(db,key,approval,targets) {
@@ -444,7 +451,7 @@ const {dispatch,beginHandoff} = (()=>{
   // Return a disclosure result, never a transferable permission to show material later.
   function beginHandoff(db,id,version,afterGrant=()=>{}) {
     const granted = admit(db,host=>{
-      if (!canStart(version,2) || !allowedTarget(db,host,id,'HANDOFF')) return false
+      if (!canStart(version,3) || !allowedTarget(db,host,id,'HANDOFF')) return false
       return db.prepare(`UPDATE targets SET state='HANDOFF',handoff='manual-'||id,version=version+1
         WHERE id=? AND version=? AND state='HANDOFF_PENDING' AND handoff IS NULL
           AND stopped=0 AND disputed=0 AND EXISTS(SELECT 1 FROM guards WHERE owner=targets.id)
@@ -457,38 +464,116 @@ const {dispatch,beginHandoff} = (()=>{
   return {dispatch,beginHandoff}
 })()
 
-// Inputs stand for independently correlated observations from a trusted adapter.
-// The fixture does not implement platform authentication or real receipt lookup.
-function observe(db,id,receipt) {
-  if (!receipt || receipt.source!=='platform' || receipt.status!=='PUBLISHED' ||
-      ![receipt.work,receipt.op,receipt.platform,receipt.subject].every(identifier)) return false
-  return transaction(db, () => {
-    if (original(db,id)?.mode!=='QUEUED' || receipt.op!=='op-'+id) return false
-    const matched = db.prepare(`SELECT t.state,t.disputed,d.op AS sent
-      FROM actions a JOIN targets t ON a.id=t.id LEFT JOIN dispatches d USING(op)
-      WHERE a.op=? AND a.id=? AND a.step='FINAL_SUBMIT' AND t.subject=? AND t.platform=?`)
-      .get(receipt.op,id,receipt.subject,receipt.platform)
-    if (!matched) return false
-    const {op,work,platform,subject} = receipt
-    const added = db.prepare('INSERT INTO observations VALUES(?,?) ON CONFLICT DO NOTHING').run(op,work)
-    if (!added.changes) return false
-    const collision = db.prepare(`SELECT 1 FROM observations o JOIN actions a USING(op)
-      JOIN targets t ON a.id=t.id WHERE t.platform=? AND t.subject=?
-      AND ((o.work=? AND o.op!=?) OR (o.op=? AND o.work!=?))`).get(platform,subject,work,op,op,work)
-    if (collision || !matched.sent || matched.disputed || !['IN_FLIGHT','UNKNOWN'].includes(matched.state)) {
-      // Keep the evidence and freeze all affected video histories, including
-      // successors that have acquired the guard since the original intent.
-      db.prepare(`UPDATE targets SET disputed=1,version=version+1
-        WHERE platform=? AND subject=? AND disputed=0 AND asset IN (
-          SELECT t.asset FROM observations o JOIN actions a USING(op) JOIN targets t ON a.id=t.id
-          WHERE t.platform=? AND t.subject=? AND (o.work=? OR o.op=?)
-        )`).run(platform,subject,platform,subject,work,op)
-      return false
-    }
-    db.prepare('INSERT INTO proofs VALUES(?,?,?,?)').run(op,work,platform,subject)
-    db.prepare("UPDATE targets SET state='PUBLISHED',version=version+1 WHERE id=?").run(id)
-    return true
+// This host models a trusted producer. The inbox holds input until the
+// engine commits a disposition. It never substitutes for an engine proof.
+function stageReceipt(dir,row,beforeWrite=()=>{}) {
+  const {id,op,platform,subject,work} = row
+  const pending = hosts.get(dir)?.pending
+  const key = JSON.stringify(['receipt',id,op,platform,subject,work])
+  pending?.add(key)
+  const host = new DatabaseSync(join(dir,'host.db'))
+  try {
+    beforeWrite(host)
+    sqlTransaction(host,()=>{
+      host.prepare('INSERT INTO pending_receipts VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING')
+        .run(id,op,platform,subject,work)
+      if (!host.prepare(`SELECT 1 FROM pending_receipts
+        WHERE id=? AND op=? AND platform=? AND subject=? AND work=?`)
+        .get(id,op,platform,subject,work)) throw Error('RECEIPT_NOT_STAGED')
+    })
+    pending?.delete(key)
+  } finally {
+    host.close()
+  }
+}
+
+function matchReceipt(db,id,receipt) {
+  if (original(db,id)?.mode!=='QUEUED' || receipt.op!=='op-'+id) return
+  return db.prepare(`SELECT t.state,t.disputed,d.op AS sent
+    FROM actions a JOIN targets t ON a.id=t.id LEFT JOIN dispatches d USING(op)
+    WHERE a.op=? AND a.id=? AND a.step='FINAL_SUBMIT' AND t.subject=? AND t.platform=?`)
+    .get(receipt.op,id,receipt.subject,receipt.platform)
+}
+
+function observe(db,id,input) {
+  if (!input) return false
+  const {source,status,op,platform,subject,work} = input
+  const receipt = {id,source,status,op,platform,subject,work}
+  if (receipt.source!=='platform' || receipt.status!=='PUBLISHED' ||
+      ![id,work,op,platform,subject].every(identifier)) return false
+  const matched = matchReceipt(db,id,receipt)
+  if (!matched) return false
+  if (isMainThread) stageReceipt(dirname(db.location()),receipt)
+  else if (!askHost('receipt',receipt)) throw Error('RECEIPT_NOT_STAGED')
+  exitAt('staged')
+  return consumeReceipt(db,receipt)
+}
+
+function recordReceipt(db,receipt) {
+  const {id,op,work,platform,subject} = receipt
+  const matched = matchReceipt(db,id,receipt)
+  if (!matched) throw Error('RECEIPT_MISMATCH')
+  const added = db.prepare('INSERT INTO observations VALUES(?,?) ON CONFLICT DO NOTHING').run(op,work)
+  if (!added.changes) {
+    if (!db.prepare('SELECT 1 FROM observations WHERE op=? AND work=?').get(op,work))
+      throw Error('MISSING_OBSERVATION')
+    return false
+  }
+  const collision = db.prepare(`SELECT 1 FROM observations o JOIN actions a USING(op)
+    JOIN targets t ON a.id=t.id WHERE t.platform=? AND t.subject=?
+    AND ((o.work=? AND o.op!=?) OR (o.op=? AND o.work!=?))`).get(platform,subject,work,op,op,work)
+  if (collision || !matched.sent || matched.disputed || !['IN_FLIGHT','UNKNOWN'].includes(matched.state)) {
+    // Keep the evidence and freeze all affected video histories, including
+    // successors that have acquired the guard since the original intent.
+    db.prepare(`UPDATE targets SET disputed=1,version=version+1
+      WHERE platform=? AND subject=? AND disputed=0 AND asset IN (
+        SELECT t.asset FROM observations o JOIN actions a USING(op) JOIN targets t ON a.id=t.id
+        WHERE t.platform=? AND t.subject=? AND (o.work=? OR o.op=?)
+      )`).run(platform,subject,platform,subject,work,op)
+    return false
+  }
+  db.prepare('INSERT INTO proofs VALUES(?,?,?,?)').run(op,work,platform,subject)
+  db.prepare("UPDATE targets SET state='PUBLISHED',version=version+1 WHERE id=?").run(id)
+  return true
+}
+
+function consumeReceipt(db,receipt) {
+  const {id,op,work,platform,subject} = receipt
+  // A duplicate and a dispute both return false. Acknowledge only a durable
+  // disposition, including the freeze of all related owners on a conflict.
+  const published = transaction(db,()=>{
+    const result = recordReceipt(db,receipt)
+    const recorded = db.prepare(`SELECT t.disputed FROM observations o JOIN actions a USING(op)
+      JOIN targets t ON t.id=a.id LEFT JOIN proofs p ON p.op=o.op AND p.work=o.work
+      WHERE o.op=? AND o.work=? AND t.id=? AND t.platform=? AND t.subject=?
+        AND (t.disputed=1 OR (t.state='PUBLISHED' AND p.op IS NOT NULL))`)
+      .get(op,work,id,platform,subject)
+    if (!recorded) throw Error('INCOMPLETE_RECEIPT')
+    if (recorded.disputed && db.prepare(`SELECT 1 FROM targets owner
+      JOIN targets prior ON prior.platform=owner.platform AND prior.subject=owner.subject
+        AND prior.asset=owner.asset
+      JOIN actions a ON a.id=prior.id JOIN observations o ON o.op=a.op
+      WHERE owner.platform=? AND owner.subject=? AND owner.disputed=0
+        AND (o.work=? OR o.op=?) LIMIT 1`).get(platform,subject,work,op))
+      throw Error('INCOMPLETE_DISPUTE')
+    return result
   })
+  exitAt('recorded')
+  withHost(db,host=>sqlTransaction(host,()=>{
+    const ack = host.prepare(`DELETE FROM pending_receipts
+      WHERE id=? AND op=? AND platform=? AND subject=? AND work=?`)
+      .run(id,op,platform,subject,work)
+    if (ack.changes!==1) throw Error('RECEIPT_NOT_ACKNOWLEDGED')
+  }))
+  return published
+}
+
+function drainReceipts(db) {
+  const rows = withHost(db,h=>h.prepare('SELECT * FROM pending_receipts ORDER BY rowid').all())
+  for (const row of rows) {
+    // Keep an uncorrelatable input for review. Its account remains blocked.
+    if (matchReceipt(db,row.id,row)) consumeReceipt(db,row)
+  }
 }
 
 function proof(id,subject) {
@@ -509,6 +594,7 @@ function recover(db) {
         db.prepare("SELECT 1 FROM targets WHERE state='IN_FLIGHT' LIMIT 1").get())
       throw Error('RECOVERY_INCOMPLETE')
   })
+  drainReceipts(db)
   suspended.delete(dirname(db.location()))
   terms.set(db,Symbol())
 }
@@ -600,9 +686,9 @@ function inspect(dir,id,state) {
 // while its SQLite controller runs synchronously on a worker thread. No epoch
 // is copied at startup. A reply is usable only by its own wait cell.
 let sequence = 0
-function askHost(kind,epoch) {
+function askHost(kind,payload) {
   const cell = new Int32Array(new SharedArrayBuffer(4))
-  parentPort.postMessage({kind,epoch,seq:++sequence,cell})
+  parentPort.postMessage({kind,payload,seq:++sequence,cell})
   if (Atomics.wait(cell,0,0,kind==='check'?1000:5000)==='timed-out') return false
   return Atomics.load(cell,0)===1
 }
@@ -620,11 +706,11 @@ function relay() {
   process.on('message',reply=>{
     if (pending && pending.seq===reply?.seq) finish(reply.allow===true?1:-1)
   })
-  engine.on('message',({kind,epoch,seq,cell})=>{
+  engine.on('message',({kind,payload,seq,cell})=>{
     finish(-1)
     pending = {seq,cell}
     if (!process.connected) return finish(-1)
-    process.send({kind,epoch,seq},error=>{
+    process.send({kind,payload,seq},error=>{
       if (error && pending?.seq===seq) finish(-1)
     })
   })
@@ -650,14 +736,18 @@ async function child(dir,id,point='normal',atBarrier=()=>{},replyMode='normal') 
   proc.stdout.resume()
   proc.on('message',request=>{
     try {
-      const {kind,seq,epoch} = request
+      const {kind,seq,payload} = request
       assert.equal(seq,trace.length+1)
       trace.push(kind)
-      // Only the explicit test barrier may wait for changes or write ledgers.
-      // A check only reads host memory and never waits on either database.
+      // Receipt ingress runs outside both decision locks. A continuity
+      // check only reads memory and never waits on either database.
+      if (kind==='receipt') {
+        stageReceipt(dir,payload)
+        return proc.send({seq,allow:true})
+      }
       if (kind==='barrier') atBarrier()
       else assert.equal(kind,'check')
-      const allow = kind==='barrier' || (typeof epoch==='string' && epoch===liveEpoch(dir))
+      const allow = kind==='barrier' || (typeof payload==='string' && payload===liveEpoch(dir))
       if (kind==='check' && trace.includes('barrier')) {
         if (replyMode==='disconnect') return proc.disconnect()
         if (replyMode==='silent') return
@@ -672,7 +762,7 @@ async function child(dir,id,point='normal',atBarrier=()=>{},replyMode='normal') 
   })
   const [status,signal] = await once(proc,'exit').finally(()=>clearTimeout(timer))
   if (failure) throw failure
-  const crashed = ['before','intent','dispatch','accepted','receipt','boot'].includes(point)
+  const crashed = ['before','intent','dispatch','accepted','staged','recorded','receipt','boot'].includes(point)
   assert.equal(signal,null,stderr)
   assert.equal(status,crashed?42:0,stderr)
   return trace
@@ -1128,7 +1218,7 @@ if (process.argv[2]==='--competitor') {
       set.run(cap-delta,'A')
       assert.equal(claim(db,'A',cap-delta),false)
       assert.equal(read('A'),cap-delta)
-      if (delta<=1) {
+      if (delta<=2) {
         set.run(cap-delta,'B')
         assert.equal(beginHandoff(db,'B',cap-delta),false)
         assert.equal(read('B'),cap-delta)
@@ -1151,10 +1241,10 @@ if (process.argv[2]==='--competitor') {
     assert.equal(observe(db,'C',{...receipt,work:'conflict'}),false)
     assert.equal(read('C'),cap)
     assert.equal(hits(dir,'C'),1)
-    set.run(cap-2,'D')
-    assert.ok(beginHandoff(db,'D',cap-2))
-    assert.ok(stop(db,'D',cap-1))
-    assert.equal(read('D'),cap)
+    set.run(cap-3,'D')
+    assert.ok(beginHandoff(db,'D',cap-3))
+    assert.ok(stop(db,'D',cap-2))
+    assert.equal(read('D'),cap-1)
     assert.deepEqual(disclosures(dir,'D'),['manual-D'])
     db.close()
   })
@@ -1205,6 +1295,218 @@ if (process.argv[2]==='--competitor') {
       db.close()
       assert.deepEqual(['A','B','C'].map(id=>hits(dir,id)),[0,0,1])
     }
+  })
+
+  function pendingCount(db) {
+    return withHost(db,h=>h.prepare('SELECT count(*) AS n FROM pending_receipts').get().n)
+  }
+
+  function transferred(dir,mode) {
+    const db = start(dir)
+    seed(db,'r','a',[['A','one']])
+    assert.ok(claim(db,'A',0))
+    assert.ok(stop(db,'A',1))
+    seed(db,'next','b',[['B','one',mode,VIDEO,'A',2],['C','two']])
+    return db
+  }
+
+  for (const mode of ['QUEUED','HANDOFF']) {
+    test('late receipt survives failed recording before '+mode,t=>{
+      for (const fault of ['normal','busy','full','rollback','omitted']) {
+        const dir = fixture(t)
+        const db = transferred(dir,mode)
+        const writer = new DatabaseSync(join(dir,'local.db'))
+        if (fault==='busy') writer.exec('BEGIN IMMEDIATE')
+        if (fault==='full') limitPages(db,'INSERT ON observations')
+        if (fault==='rollback') db.exec(`CREATE TEMP TRIGGER abort_update BEFORE UPDATE OF disputed ON targets
+          BEGIN SELECT RAISE(ROLLBACK,'ABORT_DISPUTE'); END`)
+        if (fault==='omitted') db.exec(`CREATE TEMP TRIGGER omit_owner BEFORE UPDATE OF disputed ON targets
+          WHEN OLD.id='B' BEGIN SELECT RAISE(IGNORE); END`)
+        const accept = ()=>observe(db,'A',proof('A','one'))
+        try {
+          if (fault==='normal') assert.equal(accept(),false)
+          else assert.throws(accept,({busy:{errcode:5},full:{errcode:13},
+            rollback:/ABORT_DISPUTE/,omitted:/INCOMPLETE_DISPUTE/})[fault])
+        } finally {
+          writer.close()
+        }
+        assert.equal(pendingCount(db),Number(fault!=='normal'),fault)
+        assert.equal(db.prepare('SELECT count(*) AS n FROM observations').get().n,Number(fault==='normal'))
+        db.close()
+        const next = start(dir)
+        assert.equal(pendingCount(next),0)
+        assert.equal(next.prepare('SELECT count(*) AS n FROM observations').get().n,1)
+        const owners = next.prepare('SELECT id FROM targets WHERE disputed=1 ORDER BY id').all()
+        assert.deepEqual(owners.map(o=>o.id),['A','B'],fault)
+        const v = next.prepare("SELECT version FROM targets WHERE id='B'").get().version
+        if (mode==='HANDOFF') assert.equal(beginHandoff(next,'B',v),false)
+        else assert.equal(claim(next,'B',v),false)
+        assert.ok(claim(next,'C',0))
+        assert.ok(dispatch(next,dir,'C',1,true))
+        next.close()
+        assert.deepEqual([hits(dir,'B'),hits(dir,'C')],[0,1])
+        assert.deepEqual(disclosures(dir,'B'),[])
+      }
+    })
+
+    test('pending evidence vetoes last delivery '+mode,t=>{
+      const dir = fixture(t)
+      const db = transferred(dir,mode)
+      const gap = ()=>stageReceipt(dir,{id:'A',...proof('A','one')})
+      if (mode==='QUEUED') {
+        assert.ok(claim(db,'B',0))
+        assert.equal(dispatch(db,dir,'B',1,true,gap),false)
+      } else assert.equal(beginHandoff(db,'B',0,gap),false)
+      assert.equal(pendingCount(db),1)
+      assert.equal(hits(dir,'B'),0)
+      assert.deepEqual(disclosures(dir,'B'),[])
+      assert.ok(claim(db,'C',0))
+      assert.ok(dispatch(db,dir,'C',1,true))
+      recover(db)
+      inspect(dir,'B',mode==='QUEUED'?'UNKNOWN':'HANDOFF')
+      assert.equal(db.prepare("SELECT disputed FROM targets WHERE id='B'").get().disputed,1)
+      assert.equal(pendingCount(db),0)
+      db.close()
+    })
+  }
+
+  for (const point of ['staged','recorded']) {
+    test('receipt replay after process exit at '+point,async t=>{
+      const dir = fixture(t)
+      const db = start(dir)
+      seed(db,'r','a',[['A','one']])
+      db.close()
+      await child(dir,'A',point)
+      inspect(dir,'A',point==='staged'?'IN_FLIGHT':'PUBLISHED')
+      const before = open(dir)
+      assert.equal(pendingCount(before),1)
+      assert.equal(hits(dir,'A'),1)
+      revoke(dir,'r','one')
+      before.close()
+      await child(dir,'A','boot')
+      await child(dir,'A')
+      inspect(dir,'A','PUBLISHED')
+      const next = open(dir)
+      assert.equal(pendingCount(next),0)
+      assert.equal(next.prepare('SELECT count(*) AS n FROM observations').get().n,1)
+      assert.equal(next.prepare('SELECT version FROM targets').get().version,point==='staged'?3:2)
+      assert.equal(next.prepare('SELECT disputed FROM targets').get().disputed,0)
+      next.close()
+      assert.equal(hits(dir,'A'),1)
+    })
+  }
+
+  test('handoff reserves the last history dispute',t=>{
+    const dir = fixture(t)
+    const db = transferred(dir,'HANDOFF')
+    const max = Number.MAX_SAFE_INTEGER
+    const set = db.prepare("UPDATE targets SET version=? WHERE id='B'")
+    set.run(max-2)
+    assert.equal(beginHandoff(db,'B',max-2),false)
+    set.run(max-3)
+    assert.ok(beginHandoff(db,'B',max-3))
+    assert.ok(stop(db,'B',max-2))
+    assert.equal(observe(db,'A',proof('A','one')),false)
+    assert.equal(observe(db,'A',proof('A','one')),false)
+    const b = db.prepare("SELECT version,disputed,stopped FROM targets WHERE id='B'").get()
+    assert.deepEqual([b.version,b.disputed,b.stopped],[max,1,1])
+    assert.equal(pendingCount(db),0)
+    assert.deepEqual(disclosures(dir,'B'),['manual-B'])
+    db.close()
+  })
+
+  test('staging failure keeps an exact outstanding input across worker restart',async t=>{
+    const dir = fixture(t)
+    const db = transferred(dir,'QUEUED')
+    const row = {id:'A',...proof('A','one')}
+    assert.throws(()=>stageReceipt(dir,row,h=>limitPages(h,'INSERT ON pending_receipts')),{errcode:13})
+    assert.equal(pendingCount(db),0)
+    assert.equal(liveEpoch(dir),null)
+    recover(db)
+    assert.equal(claim(db,'B',0),false)
+    db.close()
+    await child(dir,'B')
+    assert.equal(hits(dir,'B'),0)
+    stageReceipt(dir,{...row,work:'other'})
+    assert.equal(liveEpoch(dir),null)
+    stageReceipt(dir,row)
+    assert.ok(liveEpoch(dir))
+    const next = start(dir)
+    assert.equal(pendingCount(next),0)
+    assert.equal(next.prepare('SELECT count(*) AS n FROM observations').get().n,2)
+    assert.equal(next.prepare("SELECT disputed FROM targets WHERE id='B'").get().disputed,1)
+    next.close()
+  })
+
+  test('acknowledge only the recorded event after committing its proof',t=>{
+    const dir = fixture(t)
+    const db = start(dir)
+    seed(db,'r','a',[['A','one']])
+    assert.ok(claim(db,'A',0))
+    assert.ok(dispatch(db,dir,'A',1,true))
+    const first = {id:'A',...proof('A','one')}
+    const second = {...first,work:'different'}
+    stageReceipt(dir,first)
+    stageReceipt(dir,second)
+    stageReceipt(dir,first)
+    assert.equal(pendingCount(db),2)
+    withHost(db,h=>h.exec(`CREATE TRIGGER ignore_ack BEFORE DELETE ON pending_receipts
+      BEGIN SELECT RAISE(IGNORE); END`))
+    assert.throws(()=>consumeReceipt(db,first),/RECEIPT_NOT_ACKNOWLEDGED/)
+    inspect(dir,'A','PUBLISHED')
+    assert.equal(pendingCount(db),2)
+    withHost(db,h=>h.exec('DROP TRIGGER ignore_ack'))
+    assert.equal(consumeReceipt(db,first),false)
+    assert.equal(pendingCount(db),1)
+    recover(db)
+    assert.equal(pendingCount(db),0)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM observations').get().n,2)
+    assert.equal(db.prepare('SELECT disputed FROM targets').get().disputed,1)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM proofs').get().n,1)
+    assert.equal(hits(dir,'A'),1)
+    db.close()
+  })
+
+  test('no acknowledgement for partial proof or incomplete publication',t=>{
+    for (const table of ['observations','proofs','targets']) {
+      const dir = fixture(t)
+      const db = start(dir)
+      seed(db,'r','a',[['A','one']])
+      assert.ok(claim(db,'A',0))
+      assert.ok(dispatch(db,dir,'A',1,true))
+      const change = table==='targets'?'UPDATE':'INSERT'
+      db.exec(`CREATE TEMP TRIGGER skip BEFORE ${change} ON ${table} BEGIN SELECT RAISE(IGNORE); END`)
+      assert.throws(()=>observe(db,'A',proof('A','one')),/MISSING_OBSERVATION|INCOMPLETE_RECEIPT/)
+      db.exec('DROP TRIGGER skip')
+      assert.equal(db.prepare('SELECT count(*) AS n FROM observations').get().n,0)
+      inspect(dir,'A','IN_FLIGHT')
+      assert.equal(pendingCount(db),1)
+      recover(db)
+      assert.equal(pendingCount(db),0)
+      inspect(dir,'A','PUBLISHED')
+      assert.equal(hits(dir,'A'),1)
+      db.close()
+    }
+  })
+
+  test('unmatched queued evidence stays scoped until repaired',t=>{
+    const dir = fixture(t)
+    const db = transferred(dir,'QUEUED')
+    const row = {id:'A',...proof('A','one')}
+    stageReceipt(dir,row)
+    db.exec("UPDATE commands SET payload=payload||' ' WHERE id='r'")
+    recover(db)
+    assert.equal(pendingCount(db),1)
+    assert.equal(claim(db,'B',0),false)
+    assert.throws(()=>seed(db,'other','other-a',[['D','one','QUEUED',sha256('other')]]),/PENDING_EVIDENCE/)
+    assert.ok(claim(db,'C',0))
+    assert.ok(dispatch(db,dir,'C',1,true))
+    db.exec("UPDATE commands SET payload=rtrim(payload) WHERE id='r'")
+    recover(db)
+    assert.equal(pendingCount(db),0)
+    assert.equal(db.prepare("SELECT disputed FROM targets WHERE id='B'").get().disputed,1)
+    assert.deepEqual([hits(dir,'B'),hits(dir,'C')],[0,1])
+    db.close()
   })
 
   // An actual worker process is already alive before the host changes. A
@@ -1288,7 +1590,8 @@ if (process.argv[2]==='--competitor') {
     assert.equal(withdraw(owner,'r','a',batch,'two'),'CANCELLED')
     owner.close()
     recover(other)
-    assert.ok(observe(other,'C',proof('C','three')))
+    inspect(dir,'C','PUBLISHED')
+    assert.equal(observe(other,'C',proof('C','three')),false)
     other.close()
     assert.deepEqual(['A','B','C'].map(id=>hits(dir,id)),[0,0,1])
   })
@@ -1942,10 +2245,10 @@ if (process.argv[2]==='--competitor') {
       db.close()
       inspect(dir,'A','IN_FLIGHT')
       await child(dir,'A')
-      inspect(dir,'A','UNKNOWN')
+      inspect(dir,'A',accepted?'PUBLISHED':'UNKNOWN')
       if (accepted) {
         const recovered = open(dir)
-        assert.ok(observe(recovered,'A',proof('A','one')))
+        assert.equal(observe(recovered,'A',proof('A','one')),false)
         recovered.close()
       }
       await child(dir,'A')
