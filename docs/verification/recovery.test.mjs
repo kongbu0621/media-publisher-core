@@ -1,7 +1,7 @@
 // Design probe only. All fixtures are local, single-controller and synthetic.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -9,28 +9,63 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
+// No application records in the lock file. The OS releases this SQLite writer
+// lock on process exit. A competing controller must not run a recovery sweep.
+class Ledger extends DatabaseSync {
+  #lock
+  generation = 0
+  acquire() {
+    if (this.#lock?.isTransaction) return true
+    const lock = new DatabaseSync(join(dirname(this.location()),'control.db'))
+    try {
+      lock.exec('BEGIN IMMEDIATE')
+      this.#lock = lock
+      return true
+    } catch (error) {
+      lock.close()
+      if (error.errcode===5) return false
+      throw error
+    }
+  }
+  close() {
+    super.close()
+    this.#lock?.close()
+    this.#lock = undefined
+  }
+}
+
 function open(dir) {
-  const db = new DatabaseSync(join(dir, 'local.db'))
+  const db = new Ledger(join(dir, 'local.db'))
   db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON')
   // TEMP rows share the intent transaction and disappear with the controller connection.
   db.exec('CREATE TEMP TABLE live(id TEXT PRIMARY KEY,op TEXT UNIQUE NOT NULL,version INTEGER NOT NULL) STRICT')
   return db
 }
 
+// The host outlives its workers. A cold host starts with no continuity for
+// earlier approvals. The epoch is a synthetic instance label, not a credential.
+const hosts = new Map()
+function liveEpoch(dir) {
+  const instance = hosts.get(dir)
+  return instance && !instance.pending.size ? instance.epoch : null
+}
+
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'publish-contract-'))
+  hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
   t.after(() => {
+    hosts.delete(dir)
     suspended.delete(dir)
     rmSync(dir, { recursive: true, force: true })
   })
   const remote = new DatabaseSync(join(dir, 'observed.db'))
   // No receiver uniqueness. A second dispatch always increments the count.
-  remote.exec('CREATE TABLE hits(id TEXT, op TEXT)')
+  remote.exec('CREATE TABLE hits(id TEXT, op TEXT); CREATE TABLE deliveries(id TEXT, handoff TEXT)')
   remote.close()
   // Fake host decisions are independent of the engine's command ledger.
   const host = new DatabaseSync(join(dir,'host.db'))
   host.exec(`CREATE TABLE approvals(cmd TEXT PRIMARY KEY,approval TEXT UNIQUE NOT NULL,digest TEXT NOT NULL,
-      starts INTEGER NOT NULL,expires INTEGER NOT NULL) STRICT;
+      starts INTEGER NOT NULL,expires INTEGER NOT NULL,epoch TEXT NOT NULL,payload TEXT NOT NULL) STRICT;
     CREATE TABLE clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1), tick INTEGER, high INTEGER NOT NULL) STRICT;
     INSERT INTO clock VALUES(1,10,10);
     CREATE TABLE revoked(cmd TEXT,subject TEXT, PRIMARY KEY(cmd,subject)) STRICT;`)
@@ -135,8 +170,11 @@ function withHost(db,fn) {
 }
 
 function approve(db,key,approval,targets) {
-  const {digest} = request(key,approval,targets)
-  withHost(db,host=>host.prepare('INSERT INTO approvals VALUES(?,?,?,10,20)').run(key,approval,digest))
+  const {digest,payload} = request(key,approval,targets)
+  const epoch = liveEpoch(dirname(db.location()))
+  if (!epoch) throw Error('HOST_UNAVAILABLE')
+  withHost(db,host=>host.prepare('INSERT INTO approvals VALUES(?,?,?,10,20,?,?)')
+    .run(key,approval,digest,epoch,payload))
 }
 
 // Test clock. A missing reading or regression below the observed high water mark
@@ -154,11 +192,12 @@ function seed(db,key,approval,targets) {
 // Acquire in one order. No adapter or receiver call runs inside either scope.
 function admit(db,fn) {
   if (suspended.has(dirname(db.location()))) throw Error('RECOVERY_REQUIRED')
+  if (!db.acquire()) throw Error('CONTROLLER_BUSY')
   return withHost(db,host=>transaction(host,()=>transaction(db,()=>fn(host))))
 }
 
 function approved(host,key,approval,digest) {
-  return host.prepare('SELECT starts,expires FROM approvals WHERE cmd=? AND approval=? AND digest=?')
+  return host.prepare('SELECT starts,expires,epoch FROM approvals WHERE cmd=? AND approval=? AND digest=?')
     .get(key,approval,digest)
 }
 
@@ -171,6 +210,7 @@ function revoked(host,key,subject) {
 function denial(host,key,approval,digest,subjects) {
   const binding = approved(host,key,approval,digest)
   if (!binding) return 'UNBOUND_APPROVAL'
+  if (binding.epoch!==liveEpoch(dirname(host.location()))) return 'HOST_UNAVAILABLE'
   const clock = host.prepare('SELECT tick FROM clock WHERE tick>=high').get()
   if (!clock || !(binding.starts<=clock.tick && clock.tick<binding.expires)) return 'INACTIVE'
   if (subjects.some(subject=>revoked(host,key,subject))) return 'REVOKED'
@@ -294,32 +334,93 @@ function withdraw(db,key,approval,targets,subject) {
   })
 }
 
-function dispatch(db,dir,id,version,allowed) {
-  if (!identifier(id) || !validVersion(version) || dir!==dirname(db.location())) return false
-  const grant = admit(db,host=>{
-    const owner = db.prepare('SELECT op FROM live WHERE id=? AND version=?').get(id,version)
-    if (!owner) return false
-    if (allowed!==true || !allowedTarget(db,host,id,'QUEUED')) {
-      stopCurrent(db,id,version)
-      return false
+const {dispatch,beginHandoff} = (()=>{
+  // Only the call which just committed a grant can enter this path. Tests insert
+  // an event in the gap. No user or adapter callback runs under a business lock.
+  function deliver(db,id,version,mode,op,afterGrant) {
+    const generation = db.generation
+    afterGrant()
+    if (!db.isOpen || db.generation!==generation) return false
+    const dir = dirname(db.location())
+    const remote = new DatabaseSync(join(dir,'observed.db'))
+    try {
+      const statement = remote.prepare(mode==='HANDOFF'
+        ? 'INSERT INTO deliveries VALUES(?,?)' : 'INSERT INTO hits VALUES(?,?)')
+      const current = admit(db,host=>{
+        const t = original(db,id)
+        if (!t || t.mode!==mode || t.version!==version || t.stopped || t.disputed) return false
+        if (!db.prepare('SELECT 1 FROM guards WHERE owner=?').get(id)) return false
+        if (mode==='HANDOFF') {
+          if (t.state!=='HANDOFF' || t.handoff!==op) return false
+        } else if (t.state!=='IN_FLIGHT' || !db.prepare(`SELECT 1 FROM live l
+          JOIN actions a USING(id,op) JOIN dispatches d USING(op)
+          WHERE l.id=? AND l.version=? AND l.op=? AND a.step='FINAL_SUBMIT'`).get(id,version,op)) return false
+        return !denial(host,t.cmd,t.approval,t.digest,[t.subject])
+      })
+      if (!current) return false
+      statement.run(id,op)
+      return true
+    } finally {
+      remote.close()
     }
-    return db.prepare(`INSERT INTO dispatches(op)
-      SELECT a.op FROM actions a JOIN targets t ON a.id=t.id JOIN guards g ON g.owner=t.id
-      WHERE t.id=? AND t.version=? AND t.stopped=0 AND t.disputed=0
-        AND t.state='IN_FLIGHT' AND a.step='FINAL_SUBMIT' AND a.op=? AND t.handoff IS NULL
-        AND NOT EXISTS(SELECT 1 FROM actions other WHERE other.id=t.id AND other.op!=a.op)
-      ON CONFLICT(op) DO NOTHING RETURNING op`).get(id,version,owner.op)
-  })
-  if (!grant) return false
-  exitAt('dispatch')
-  const remote = new DatabaseSync(join(dir,'observed.db'))
-  try {
-    remote.prepare('INSERT INTO hits VALUES(?,?)').run(id,grant.op)
-  } finally {
-    remote.close()
   }
-  return true
-}
+
+  // Do not leave an abandoned grant running or turn it back into a retry.
+  // Keep any late evidence which committed first. If storage is unavailable
+  // the next exclusive recovery still sees the durable intent and marker.
+  function unresolved(db,id,op) {
+    if (!db.isOpen || suspended.has(dirname(db.location()))) return
+    transaction(db,()=>db.prepare(`UPDATE targets SET state='UNKNOWN',version=version+1
+      WHERE id=? AND state='IN_FLIGHT' AND EXISTS(
+        SELECT 1 FROM actions a JOIN dispatches d USING(op) WHERE a.id=targets.id AND a.op=?)`).run(id,op))
+  }
+
+  function dispatch(db,dir,id,version,allowed,afterGrant=()=>{}) {
+    if (!identifier(id) || !validVersion(version) || dir!==dirname(db.location())) return false
+    if (!db.acquire()) return false
+    const grant = admit(db,host=>{
+      const owner = db.prepare('SELECT op FROM live WHERE id=? AND version=?').get(id,version)
+      if (!owner) return false
+      if (allowed!==true || !allowedTarget(db,host,id,'QUEUED')) {
+        stopCurrent(db,id,version)
+        return false
+      }
+      return db.prepare(`INSERT INTO dispatches(op)
+        SELECT a.op FROM actions a JOIN targets t ON a.id=t.id JOIN guards g ON g.owner=t.id
+        WHERE t.id=? AND t.version=? AND t.stopped=0 AND t.disputed=0
+          AND t.state='IN_FLIGHT' AND a.step='FINAL_SUBMIT' AND a.op=? AND t.handoff IS NULL
+          AND NOT EXISTS(SELECT 1 FROM actions other WHERE other.id=t.id AND other.op!=a.op)
+        ON CONFLICT(op) DO NOTHING RETURNING op`).get(id,version,owner.op)
+    })
+    if (!grant) return false
+    exitAt('dispatch')
+    try {
+      if (deliver(db,id,version,'QUEUED',grant.op,afterGrant)) return true
+    } catch (error) {
+      try { unresolved(db,id,grant.op) } catch (secondary) {
+        throw new AggregateError([error,secondary],'Delivery and recording failed',{cause:error})
+      }
+      throw error
+    }
+    unresolved(db,id,grant.op)
+    return false
+  }
+
+  // Return a disclosure result, never a transferable permission to show material later.
+  function beginHandoff(db,id,version,afterGrant=()=>{}) {
+    const granted = admit(db,host=>{
+      if (!validVersion(version) || !allowedTarget(db,host,id,'HANDOFF')) return false
+      return db.prepare(`UPDATE targets SET state='HANDOFF',handoff='manual-'||id,version=version+1
+        WHERE id=? AND version=? AND state='HANDOFF_PENDING' AND handoff IS NULL
+          AND stopped=0 AND disputed=0 AND EXISTS(SELECT 1 FROM guards WHERE owner=targets.id)
+          AND NOT EXISTS(SELECT 1 FROM actions WHERE id=targets.id)`).run(id,version).changes===1
+    })
+    if (!granted) return false
+    return deliver(db,id,version+1,'HANDOFF','manual-'+id,afterGrant)
+  }
+
+  return {dispatch,beginHandoff}
+})()
 
 // Inputs stand for independently correlated observations from a trusted adapter.
 // The fixture does not implement platform authentication or real receipt lookup.
@@ -363,8 +464,9 @@ function exitAt(point) {
   if (process.argv[5] === point) process.exit(42)
 }
 
-// All previous workers have exited. Never run this sweep beside a live controller.
 function recover(db) {
+  if (!db.acquire()) throw Error('CONTROLLER_BUSY')
+  db.generation++
   transaction(db,()=>{
     db.exec('DELETE FROM live')
     db.exec("UPDATE targets SET state='UNKNOWN',version=version+1 WHERE state='IN_FLIGHT'")
@@ -372,24 +474,29 @@ function recover(db) {
   suspended.delete(dirname(db.location()))
 }
 
-function revoke(dir,key,subject) {
+// Only the mock host accepts revocations. An unsuccessful write leaves a
+// retry pending even if the engine reopens. Retry only the exact original key.
+function revoke(dir,key,subject,beforeWrite=()=>{}) {
+  if (!identifier(key) || !identifier(subject)) throw Error('INVALID_REVOCATION')
+  const instance = hosts.get(dir)
+  if (!instance) throw Error('HOST_UNAVAILABLE')
+  const scope = JSON.stringify([key,subject])
+  const retry = instance.pending.has(scope)
+  instance.pending.add(scope)
   const host = new DatabaseSync(join(dir,'host.db'))
   try {
-    host.prepare('INSERT INTO revoked VALUES(?,?) ON CONFLICT DO NOTHING').run(key,subject)
+    const record = host.prepare('SELECT payload,digest FROM approvals WHERE cmd=?').get(key)
+    if (record && sha256(record.payload)!==record.digest) throw Error('BINDING_MISMATCH')
+    if (!record || !JSON.parse(record.payload)[1].some(row=>row[1]===subject)) {
+      if (!retry) instance.pending.delete(scope)
+      throw Error('INVALID_REVOCATION')
+    }
+    beforeWrite(host)
+    transaction(host,()=>host.prepare('INSERT INTO revoked VALUES(?,?) ON CONFLICT DO NOTHING').run(key,subject))
+    instance.pending.delete(scope)
   } finally {
     host.close()
   }
-}
-
-// The caller may expose material only on the first committed transition.
-function beginHandoff(db,id,version) {
-  return admit(db,host=>{
-    if (!validVersion(version) || !allowedTarget(db,host,id,'HANDOFF')) return false
-    return db.prepare(`UPDATE targets SET state='HANDOFF',handoff='manual-'||id,version=version+1
-      WHERE id=? AND version=? AND state='HANDOFF_PENDING' AND handoff IS NULL
-        AND stopped=0 AND disputed=0 AND EXISTS(SELECT 1 FROM guards WHERE owner=targets.id)
-        AND NOT EXISTS(SELECT 1 FROM actions WHERE id=targets.id)`).run(id,version).changes===1
-  })
 }
 
 function worker(dir,id,afterIntent=()=>{}) {
@@ -438,10 +545,13 @@ function inspect(dir,id,state) {
   }
 }
 
+// The synchronous parent supplies the live mock host instance for this worker.
+// Each decision still reads the host ledger; no approval is created on restart.
 function child(dir,id,point='normal') {
-  const p = spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--fixture-child',dir,id,point],
+  const p = spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--fixture-child',dir,id,point,liveEpoch(dir)??''],
     { encoding:'utf8', timeout:10000 })
-  assert.equal(p.status,point==='normal'?0:42,p.error?.message || p.stderr)
+  const expected = point==='busy'?43:point==='normal'?0:42
+  assert.equal(p.status,expected,p.error?.message || p.stderr)
 }
 
 function hits(dir,id) {
@@ -456,7 +566,14 @@ function hits(dir,id) {
 }
 
 if (process.argv[2] === '--fixture-child') {
-  worker(process.argv[3],process.argv[4])
+  const [dir,id,,epoch] = process.argv.slice(3)
+  if (epoch) hosts.set(dir,{epoch,pending:new Set()})
+  try {
+    worker(dir,id)
+  } catch (error) {
+    if (error.message!=='CONTROLLER_BUSY') throw error
+    process.exitCode = 43
+  }
 } else {
   for (const [point,raw,state,count] of [
     ['before','QUEUED','QUEUED',0],
@@ -634,8 +751,181 @@ if (process.argv[2] === '--fixture-child') {
     assert.ok(claim(db,'A',0))
     db.exec("UPDATE targets SET disputed=1 WHERE id='A'")
     assert.equal(dispatch(db,dir,'A',1,true),false)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM dispatches').get().n,0)
     assert.equal(hits(dir,'A'),0)
     db.close()
+  })
+
+  function disclosures(dir,id) {
+    const receiver = new DatabaseSync(join(dir,'observed.db'),{readOnly:true})
+    try {
+      return receiver.prepare('SELECT handoff FROM deliveries WHERE id=?').all(id).map(r=>r.handoff)
+    } finally {
+      receiver.close()
+    }
+  }
+
+  // Count grants and actual effects independently. Removing the final check
+  // must fail even if the persisted state remains unchanged.
+  for (const mode of ['QUEUED','HANDOFF']) {
+    test('delivery boundary '+mode,t=>{
+      const manual = mode==='HANDOFF'
+      for (const stage of ['before','between','after']) {
+        for (const event of ['expiry','missing','rollback','revocation','stop','dispute','guard','cold']) {
+          const dir = fixture(t)
+          const db = open(dir)
+          seed(db,'r','a',[['A','one',mode]])
+          if (!manual) assert.ok(claim(db,'A',0))
+          const apply = ()=>{
+            switch (event) {
+              case 'expiry': setTime(db,20); break
+              case 'missing': setTime(db,null); break
+              case 'rollback': setTime(db,9); break
+              case 'revocation': revoke(dir,'r','one'); break
+              case 'stop': assert.ok(stop(db,'A',stage==='before' && manual ? 0 : 1)); break
+              case 'dispute': db.exec("UPDATE targets SET disputed=1 WHERE id='A'"); break
+              case 'guard': db.exec("DELETE FROM guards WHERE owner='A'"); break
+              case 'cold': hosts.set(dir,{epoch:randomUUID(),pending:new Set()}); break
+            }
+          }
+          let entered = 0
+          const gap = ()=>{
+            entered++
+            assert.equal(db.isTransaction,false)
+            if (stage==='between') apply()
+          }
+          if (stage==='before') apply()
+          const result = manual ? beginHandoff(db,'A',0,gap) : dispatch(db,dir,'A',1,true,gap)
+          if (stage==='after') apply()
+          const label = mode+' '+stage+' '+event
+          const marked = db.prepare(manual ? 'SELECT count(handoff) AS n FROM targets'
+            : 'SELECT count(*) AS n FROM dispatches').get().n
+          assert.equal(marked,Number(stage!=='before'),label)
+          assert.equal(entered,marked,label)
+          assert.equal(result,stage==='after',label)
+          if (stage==='between' && !manual) inspect(dir,'A','UNKNOWN')
+          db.close()
+          const next = open(dir)
+          recover(next)
+          const row = next.prepare("SELECT state,version FROM targets WHERE id='A'").get()
+          if (marked) {
+            assert.equal(row.state,manual?'HANDOFF':'UNKNOWN',label)
+            assert.equal(beginHandoff(next,'A',row.version),false,label)
+            assert.equal(dispatch(next,dir,'A',row.version,true),false,label)
+          }
+          next.close()
+          assert.equal(hits(dir,'A'),Number(!manual && stage==='after'),label)
+          assert.deepEqual(disclosures(dir,'A'),manual && stage==='after'?['manual-A']:[],label)
+        }
+      }
+    })
+  }
+
+  test('abandoned delivery cannot hide earlier evidence or lose the first error', t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    seed(db,'r','a',[['A','one'],['B','two'],['C','three']])
+    for (const id of ['A','B','C']) assert.ok(claim(db,id,0))
+    const failure = new Error('LOCAL_INTERRUPTION')
+    assert.throws(()=>dispatch(db,dir,'A',1,true,()=>{ throw failure }),e=>e===failure)
+    inspect(dir,'A','UNKNOWN')
+    // Inject a trusted observation as a separate input, independent of the mock receiver.
+    assert.equal(dispatch(db,dir,'B',1,true,()=>assert.ok(observe(db,'B',proof('B','two')))),false)
+    inspect(dir,'B','PUBLISHED')
+    limitPages(db,"UPDATE OF state ON targets WHEN NEW.state='UNKNOWN'")
+    assert.throws(()=>dispatch(db,dir,'C',1,true,()=>{ throw failure }),e=>
+      e instanceof AggregateError && e.cause===failure && e.errors[1].errcode===13)
+    db.close()
+    child(dir,'C')
+    inspect(dir,'C','UNKNOWN')
+    assert.deepEqual(['A','B','C'].map(id=>hits(dir,id)),[0,0,0])
+  })
+
+  test('recovery interrupts both kinds of pending delivery', t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    seed(db,'r','a',[['A','one'],['B','two','HANDOFF']])
+    assert.ok(claim(db,'A',0))
+    assert.equal(dispatch(db,dir,'A',1,true,()=>recover(db)),false)
+    assert.equal(beginHandoff(db,'B',0,()=>recover(db)),false)
+    db.close()
+    inspect(dir,'A','UNKNOWN')
+    inspect(dir,'B','HANDOFF')
+    assert.equal(hits(dir,'A'),0)
+    assert.deepEqual(disclosures(dir,'B'),[])
+  })
+
+  test('a competing process cannot recover a live controller',t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    seed(db,'r','a',[['A','one'],['B','two'],['C','three','HANDOFF']])
+    assert.ok(claim(db,'A',0))
+    const other = open(dir)
+    assert.throws(()=>recover(other),/CONTROLLER_BUSY/)
+    assert.throws(()=>beginHandoff(other,'C',0),/CONTROLLER_BUSY/)
+    other.close()
+    child(dir,'B','busy')
+    inspect(dir,'A','IN_FLIGHT')
+    assert.equal(hits(dir,'B'),0)
+    assert.ok(dispatch(db,dir,'A',1,true,()=>child(dir,'B','busy')))
+    assert.equal(hits(dir,'B'),0)
+    db.close()
+    child(dir,'B')
+    inspect(dir,'A','UNKNOWN')
+    inspect(dir,'B','PUBLISHED')
+    assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[1,1])
+  })
+
+  test('host write failure blocks workers until the exact revocation commits', t=>{
+    const dir = fixture(t)
+    const batch = [['A','one'],['B','two','HANDOFF'],['C','three']]
+    const db = open(dir)
+    seed(db,'r','a',batch)
+    assert.throws(()=>revoke(dir,'r','missing'),/INVALID_REVOCATION/)
+    assert.throws(()=>revoke(dir,'r','one',host=>limitPages(host,'INSERT ON revoked')),{errcode:13})
+    assert.equal(withHost(db,h=>revoked(h,'r','one')),false)
+    recover(db)
+    assert.equal(claim(db,'A',0),false)
+    assert.equal(beginHandoff(db,'B',0),false)
+    revoke(dir,'r','two')
+    assert.equal(claim(db,'A',0),false)
+    db.close()
+    child(dir,'A')
+    child(dir,'C')
+    assert.deepEqual([hits(dir,'A'),hits(dir,'C')],[0,0])
+    revoke(dir,'r','one')
+    const retry = open(dir)
+    assert.equal(withdraw(retry,'r','a',batch,'one'),'CANCELLED')
+    assert.equal(withdraw(retry,'r','a',batch,'two'),'CANCELLED')
+    retry.close()
+    child(dir,'C')
+    assert.deepEqual([hits(dir,'A'),hits(dir,'C')],[0,1])
+    assert.deepEqual(disclosures(dir,'B'),[])
+  })
+
+  test('cold host cannot inherit eligibility from stored approvals',t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    const batch = [['A','one'],['B','two','HANDOFF']]
+    seed(db,'r','a',batch)
+    approve(db,'delayed','a2',[['C','three']])
+    assert.throws(()=>revoke(dir,'r','one',host=>limitPages(host,'INSERT ON revoked')),{errcode:13})
+    db.close()
+    // Both the old process and its volatile pending set have gone away.
+    hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
+    child(dir,'A')
+    assert.equal(hits(dir,'A'),0)
+    const next = open(dir)
+    recover(next)
+    assert.equal(beginHandoff(next,'B',0),false)
+    assert.throws(()=>register(next,'delayed','a2',[['C','three']]),/HOST_UNAVAILABLE/)
+    assert.equal(register(next,'r','a',batch),'replayed')
+    assert.equal(withdraw(next,'r','a',batch,'one'),'CANCELLED')
+    assert.equal(withdraw(next,'delayed','a2',[['C','three']],'three'),'WITHDRAWN')
+    assert.equal(seed(next,'fresh','a3',[['D','one','QUEUED',VIDEO,'A',1]]),'created')
+    next.close()
+    child(dir,'D')
+    assert.deepEqual([hits(dir,'A'),hits(dir,'D')],[0,1])
   })
 
   test('frozen mode survives a queue projection error in either direction', t=>{
@@ -665,6 +955,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0)
     assert.equal(claim(db,'A',0),false)
     assert.equal(dispatch(db,dir,'C',1,true),false)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM dispatches').get().n,0)
     db.close()
     worker(dir,'B')
     assert.deepEqual(['A','B','C'].map(id=>hits(dir,id)),[0,1,0])
@@ -990,14 +1281,16 @@ if (process.argv[2] === '--fixture-child') {
     })
     db.exec(`CREATE TEMP TRIGGER check_writer AFTER INSERT ON dispatches
       BEGIN SELECT probe_writer(); END`)
-    assert.ok(dispatch(db,dir,'A',1,true))
+    // Revocation failed to persist while the host was busy. The marker stays,
+    // but the current host withholds delivery until that exact stop is saved.
+    assert.equal(dispatch(db,dir,'A',1,true),false)
     assert.equal(observed,5) // SQLITE_BUSY
     revoke(dir,'r','one')
-    assert.equal(withdraw(db,'r','a',[['A','one']],'one'),'IN_FLIGHT')
+    assert.equal(withdraw(db,'r','a',[['A','one']],'one'),'UNKNOWN')
     db.close()
     child(dir,'A')
     inspect(dir,'A','UNKNOWN')
-    assert.equal(hits(dir,'A'),1)
+    assert.equal(hits(dir,'A'),0)
   })
 
   test('pending manual delivery can be cancelled without creating a handoff', t => {
@@ -1030,6 +1323,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(beginHandoff(db,'D',0),false)
     db.exec("DELETE FROM guards WHERE owner='E'")
     assert.equal(beginHandoff(db,'E',0),false)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM targets WHERE handoff IS NOT NULL').get().n,0)
     assert.ok(beginHandoff(db,'A',0))
     db.close()
     child(dir,'A')
@@ -1223,9 +1517,11 @@ if (process.argv[2] === '--fixture-child') {
 
   test('stop between intent and dispatch is durable, revoked eligibility also blocks', t => {
     const dir = fixture(t)
-    const db = open(dir)
-    seed(db,'r','a',[['A','one'],['B','two'],['C','three']])
+    const initial = open(dir)
+    seed(initial,'r','a',[['A','one'],['B','two'],['C','three']])
+    initial.close()
     worker(dir,'A',(conn,id)=>assert.equal(stop(conn,id,1),true))
+    const db = open(dir)
     assert.equal(dispatch(db,dir,'A',2,true),false)
     assert.equal(claim(db,'B',0),true)
     assert.equal(dispatch(db,dir,'B',1,false),false)
@@ -1375,9 +1671,11 @@ if (process.argv[2] === '--fixture-child') {
 
   test('one operation with conflicting works keeps both observations across restart', t => {
     const dir = fixture(t)
-    const db = open(dir)
-    seed(db,'r','a',[['A','one']])
+    const initial = open(dir)
+    seed(initial,'r','a',[['A','one']])
+    initial.close()
     worker(dir,'A')
+    const db = open(dir)
     const changed = {...proof('A','one'),work:'other'}
     for (let i=0; i<2; i++) assert.equal(observe(db,'A',changed),false)
     db.close()
