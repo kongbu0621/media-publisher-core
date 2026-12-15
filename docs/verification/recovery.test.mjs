@@ -1,6 +1,8 @@
 // Design probe only. All fixtures are local, single-controller and synthetic.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { fork, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { isMainThread, parentPort, Worker } from 'node:worker_threads'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -115,6 +117,13 @@ function fixture(t) {
 const suspended = new Set()
 
 function transaction(db, fn) {
+  if (!(db instanceof Ledger) || !db.acquire()) throw Error('CONTROLLER_BUSY')
+  return sqlTransaction(db,fn)
+}
+
+// Only the host calls this directly. Engine writes enter via transaction().
+function sqlTransaction(db,fn) {
+  if (db.isTransaction) throw Error('NESTED_TRANSACTION')
   try {
     db.exec('BEGIN IMMEDIATE')
     const result = fn()
@@ -193,7 +202,7 @@ function seed(db,key,approval,targets) {
 function admit(db,fn) {
   if (suspended.has(dirname(db.location()))) throw Error('RECOVERY_REQUIRED')
   if (!db.acquire()) throw Error('CONTROLLER_BUSY')
-  return withHost(db,host=>transaction(host,()=>transaction(db,()=>fn(host))))
+  return withHost(db,host=>sqlTransaction(host,()=>transaction(db,()=>fn(host))))
 }
 
 function approved(host,key,approval,digest) {
@@ -210,7 +219,10 @@ function revoked(host,key,subject) {
 function denial(host,key,approval,digest,subjects) {
   const binding = approved(host,key,approval,digest)
   if (!binding) return 'UNBOUND_APPROVAL'
-  if (binding.epoch!==liveEpoch(dirname(host.location()))) return 'HOST_UNAVAILABLE'
+  const continuous = isMainThread
+    ? binding.epoch===liveEpoch(dirname(host.location()))
+    : askHost('check',binding.epoch)
+  if (!continuous) return 'HOST_UNAVAILABLE'
   const clock = host.prepare('SELECT tick FROM clock WHERE tick>=high').get()
   if (!clock || !(binding.starts<=clock.tick && clock.tick<binding.expires)) return 'INACTIVE'
   if (subjects.some(subject=>revoked(host,key,subject))) return 'REVOKED'
@@ -231,9 +243,14 @@ function original(db,id) {
   return {...t,mode:row[2]}
 }
 
-function allowedTarget(db,host,id,mode) {
+function targetDenial(db,host,id,mode) {
   const t = original(db,id)
-  return !!t && t.mode===mode && !denial(host,t.cmd,t.approval,t.digest,[t.subject])
+  if (!t || t.mode!==mode) return 'TARGET_MISMATCH'
+  return denial(host,t.cmd,t.approval,t.digest,[t.subject])
+}
+
+function allowedTarget(db,host,id,mode) {
+  return targetDenial(db,host,id,mode)===null
 }
 
 const validVersion = v => Number.isSafeInteger(v) && v>=0 && v<Number.MAX_SAFE_INTEGER
@@ -292,7 +309,7 @@ function claim(db,id,version) {
 // This stop is serialized with the last check before handoff. Only the current
 // live controller can prove a reserved intent never crossed that boundary.
 function stopCurrent(db,id,version) {
-  assert.ok(db.isTransaction)
+  assert.ok(db instanceof Ledger && db.isTransaction && db.acquire())
   if (!validVersion(version) || !original(db,id)) return false
   return db.prepare(`UPDATE targets SET stopped=1, version=version+1,
     state=CASE
@@ -381,8 +398,21 @@ const {dispatch,beginHandoff} = (()=>{
     const grant = admit(db,host=>{
       const owner = db.prepare('SELECT op FROM live WHERE id=? AND version=?').get(id,version)
       if (!owner) return false
-      if (allowed!==true || !allowedTarget(db,host,id,'QUEUED')) {
-        stopCurrent(db,id,version)
+      const reason = targetDenial(db,host,id,'QUEUED')
+      if (allowed!==true || reason) {
+        // A pause can concern another subject. It cannot manufacture a stop
+        // or change an earlier grant. Only the live owner can prove no send.
+        if (db.prepare('SELECT 1 FROM dispatches WHERE op=?').get(owner.op)) return false
+        if (reason==='HOST_UNAVAILABLE') {
+          db.prepare(`UPDATE targets SET state='NOT_SENT',version=version+1
+            WHERE id=? AND version=? AND state='IN_FLIGHT' AND stopped=0 AND disputed=0
+              AND handoff IS NULL AND EXISTS(SELECT 1 FROM actions
+                WHERE id=targets.id AND op=? AND step='FINAL_SUBMIT')
+              AND NOT EXISTS(SELECT 1 FROM actions JOIN dispatches USING(op) WHERE id=targets.id)`)
+            .run(id,version,owner.op)
+        } else if (reason!=='TARGET_MISMATCH') {
+          stopCurrent(db,id,version)
+        }
         return false
       }
       return db.prepare(`INSERT INTO dispatches(op)
@@ -465,9 +495,8 @@ function exitAt(point) {
 }
 
 function recover(db) {
-  if (!db.acquire()) throw Error('CONTROLLER_BUSY')
-  db.generation++
   transaction(db,()=>{
+    db.generation++
     db.exec('DELETE FROM live')
     db.exec("UPDATE targets SET state='UNKNOWN',version=version+1 WHERE state='IN_FLIGHT'")
   })
@@ -492,7 +521,7 @@ function revoke(dir,key,subject,beforeWrite=()=>{}) {
       throw Error('INVALID_REVOCATION')
     }
     beforeWrite(host)
-    transaction(host,()=>host.prepare('INSERT INTO revoked VALUES(?,?) ON CONFLICT DO NOTHING').run(key,subject))
+    sqlTransaction(host,()=>host.prepare('INSERT INTO revoked VALUES(?,?) ON CONFLICT DO NOTHING').run(key,subject))
     instance.pending.delete(scope)
   } finally {
     host.close()
@@ -545,13 +574,86 @@ function inspect(dir,id,state) {
   }
 }
 
-// The synchronous parent supplies the live mock host instance for this worker.
-// Each decision still reads the host ledger; no approval is created on restart.
-function child(dir,id,point='normal') {
-  const p = spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--fixture-child',dir,id,point,liveEpoch(dir)??''],
-    { encoding:'utf8', timeout:10000 })
-  const expected = point==='busy'?43:point==='normal'?0:42
-  assert.equal(p.status,expected,p.error?.message || p.stderr)
+// Synthetic local IPC. The child main thread relays one outstanding request
+// while its SQLite controller runs synchronously on a worker thread. No epoch
+// is copied at startup. A reply is usable only by its own wait cell.
+let sequence = 0
+function askHost(kind,epoch) {
+  const cell = new Int32Array(new SharedArrayBuffer(4))
+  parentPort.postMessage({kind,epoch,seq:++sequence,cell})
+  if (Atomics.wait(cell,0,0,kind==='check'?1000:5000)==='timed-out') return false
+  return Atomics.load(cell,0)===1
+}
+
+function relay() {
+  const engine = new Worker(fileURLToPath(import.meta.url),{argv:process.argv.slice(2)})
+  let pending
+  function finish(value) {
+    if (!pending) return
+    Atomics.store(pending.cell,0,value)
+    Atomics.notify(pending.cell,0)
+    pending = undefined
+  }
+  process.on('disconnect',()=>finish(-1))
+  process.on('message',reply=>{
+    if (pending && pending.seq===reply?.seq) finish(reply.allow===true?1:-1)
+  })
+  engine.on('message',({kind,epoch,seq,cell})=>{
+    finish(-1)
+    pending = {seq,cell}
+    if (!process.connected) return finish(-1)
+    process.send({kind,epoch,seq},error=>{
+      if (error && pending?.seq===seq) finish(-1)
+    })
+  })
+  engine.on('exit',code=>process.exit(code))
+}
+
+// Busy probes run synchronously inside a grant hook. They must be refused
+// before any authorization exchange or recovery write.
+function competitor(dir,id) {
+  const p = spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--competitor',dir,id],
+    {encoding:'utf8',timeout:10000})
+  assert.equal(p.status,43,p.error?.message || p.stderr)
+}
+
+async function child(dir,id,point='normal',atBarrier=()=>{},replyMode='normal') {
+  const proc = fork(fileURLToPath(import.meta.url),[ '--fixture-child',dir,id,point ],
+    {execArgv:[],silent:true})
+  const timer = setTimeout(()=>proc.kill(),15000)
+  let stderr = ''
+  const trace = []
+  let failure
+  proc.stderr.on('data',data=>{ stderr+=data })
+  proc.stdout.resume()
+  proc.on('message',request=>{
+    try {
+      const {kind,seq,epoch} = request
+      assert.equal(seq,trace.length+1)
+      trace.push(kind)
+      // Only the explicit test barrier may wait for changes or write ledgers.
+      // A check only reads host memory and never waits on either database.
+      if (kind==='barrier') atBarrier()
+      else assert.equal(kind,'check')
+      const allow = kind==='barrier' || (typeof epoch==='string' && epoch===liveEpoch(dir))
+      if (kind==='check' && trace.includes('barrier')) {
+        if (replyMode==='disconnect') return proc.disconnect()
+        if (replyMode==='silent') return
+        if (replyMode==='stale') return proc.send({seq:seq-1,allow:true})
+        if (replyMode==='malformed') return proc.send({seq,allow:'true'})
+      }
+      proc.send({seq,allow})
+    } catch (error) {
+      failure = error
+      proc.kill()
+    }
+  })
+  const [status,signal] = await once(proc,'exit').finally(()=>clearTimeout(timer))
+  if (failure) throw failure
+  const crashed = ['before','intent','dispatch','accepted','receipt','boot'].includes(point)
+  assert.equal(signal,null,stderr)
+  assert.equal(status,crashed?42:0,stderr)
+  return trace
 }
 
 function hits(dir,id) {
@@ -565,16 +667,38 @@ function hits(dir,id) {
   }
 }
 
-if (process.argv[2] === '--fixture-child') {
-  const [dir,id,,epoch] = process.argv.slice(3)
-  if (epoch) hosts.set(dir,{epoch,pending:new Set()})
+if (process.argv[2]==='--competitor') {
   try {
-    worker(dir,id)
+    worker(process.argv[3],process.argv[4])
   } catch (error) {
     if (error.message!=='CONTROLLER_BUSY') throw error
     process.exitCode = 43
   }
+} else if (process.argv[2]==='--fixture-child' && isMainThread) {
+  relay()
+} else if (process.argv[2]==='--fixture-child') {
+  const [dir,id,point] = process.argv.slice(3)
+  if (point.startsWith('pause-')) {
+    const [,mode,stage] = point.split('-')
+    const db = open(dir)
+    const pause = ()=>assert.ok(askHost('barrier'))
+    try {
+      recover(db)
+      if (stage==='before') pause()
+      const gap = stage==='after' ? pause : ()=>{}
+      if (mode==='manual') beginHandoff(db,id,0,gap)
+      else if (claim(db,id,0)) {
+        if (stage==='intent') pause()
+        dispatch(db,dir,id,1,true,gap)
+      }
+    } finally {
+      db.close()
+    }
+  } else {
+    worker(dir,id)
+  }
 } else {
+
   for (const [point,raw,state,count] of [
     ['before','QUEUED','QUEUED',0],
     ['intent','IN_FLIGHT','UNKNOWN',0],
@@ -582,13 +706,13 @@ if (process.argv[2] === '--fixture-child') {
     ['accepted','IN_FLIGHT','UNKNOWN',1],
     ['receipt','PUBLISHED','PUBLISHED',1],
   ]) {
-    test('restart after '+point, t => {
+    test('restart after '+point, async t => {
       const dir = fixture(t)
       const db = open(dir)
       seed(db,'r','a',[['A','one'],['B','two']])
       db.close()
-      child(dir,'A')
-      child(dir,'B',point)
+      await child(dir,'A')
+      await child(dir,'B',point)
       inspect(dir,'B',raw)
       const rawDb = new DatabaseSync(join(dir,'local.db'),{readOnly:true})
       try {
@@ -598,12 +722,12 @@ if (process.argv[2] === '--fixture-child') {
         rawDb.close()
       }
       assert.equal(hits(dir,'B'),count)
-      child(dir,'B','boot')
+      await child(dir,'B','boot')
       inspect(dir,'B',state)
       assert.equal(hits(dir,'B'),count)
       for (let i=0; i<4; i++) {
-        child(dir,'A')
-        child(dir,'B')
+        await child(dir,'A')
+        await child(dir,'B')
         inspect(dir,'A','PUBLISHED')
         inspect(dir,'B',point==='before'?'PUBLISHED':state)
         assert.equal(hits(dir,'A'),1)
@@ -619,7 +743,7 @@ if (process.argv[2] === '--fixture-child') {
     ['dispatched','IN_FLIGHT',1],
     ['published','PUBLISHED',1],
   ]) {
-    test('withdraw at '+point+' survives lost replies and restart', t => {
+    test('withdraw at '+point+' survives lost replies and restart', async t => {
       const dir = fixture(t)
       const batch = [['A','one'],['B','two']]
       const db = open(dir)
@@ -646,8 +770,8 @@ if (process.argv[2] === '--fixture-child') {
         assert.equal(row.version,point==='queued'?1:point==='published'?3:2)
       }
       reopened.close()
-      child(dir,'A')
-      child(dir,'B')
+      await child(dir,'A')
+      await child(dir,'B')
       assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[pending?0:1,received])
       if (!pending) {
         inspect(dir,'A','PUBLISHED')
@@ -656,7 +780,7 @@ if (process.argv[2] === '--fixture-child') {
     })
   }
 
-  test('queued cancellation transfers once, late stop cannot reach the successor', t => {
+  test('queued cancellation transfers once, late stop cannot reach the successor', async t => {
     const dir = fixture(t)
     const db = open(dir)
     const original = [['A','one']]
@@ -670,14 +794,14 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(stop(db,'A',1),false)
     assert.throws(()=>seed(db,'r3','a3',[['C','one','QUEUED',VIDEO,'A',1]]),/TRANSFER_BLOCKED/)
     db.close()
-    child(dir,'A')
-    child(dir,'B')
+    await child(dir,'A')
+    await child(dir,'B')
     inspect(dir,'A','CANCELLED')
     inspect(dir,'B','PUBLISHED')
     assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[0,1])
   })
 
-  test('withdrawal requires the original payload and subject, handoff stays protected', t => {
+  test('withdrawal requires the original payload and subject, handoff stays protected', async t => {
     const dir = fixture(t)
     const db = open(dir)
     const batch = [['A','one'],['B','two','HANDOFF']]
@@ -689,13 +813,13 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(withdraw(db,'r','a',batch,'two'),'HANDOFF')
     assert.throws(()=>seed(db,'r2','a2',[['C','two','QUEUED',VIDEO,'B',1]]),/TRANSFER_BLOCKED/)
     db.close()
-    child(dir,'B')
-    child(dir,'A')
+    await child(dir,'B')
+    await child(dir,'A')
     inspect(dir,'B','HANDOFF')
     assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[1,0])
   })
 
-  test('strict identities and canonical digest reject aliases before registration', t => {
+  test('strict identities and canonical digest reject aliases before registration', async t => {
     const dir = fixture(t)
     const db = open(dir)
     const valid = [['A','one','QUEUED',VIDEO]]
@@ -713,8 +837,8 @@ if (process.argv[2] === '--fixture-child') {
       assert.throws(()=>register(db,'r2','a2',[['B','one','QUEUED',asset]]),/INVALID_TARGET/)
     assert.equal(db.prepare('SELECT count(*) AS n FROM commands').get().n,1)
     db.close()
-    child(dir,'A')
-    child(dir,'B')
+    await child(dir,'A')
+    await child(dir,'B')
     assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[1,0])
   })
 
@@ -732,7 +856,8 @@ if (process.argv[2] === '--fixture-child') {
     assert.throws(()=>beginHandoff(next,'B',0),/RECOVERY_REQUIRED/)
     assert.throws(()=>claim(next,'C',0),/RECOVERY_REQUIRED/)
     assert.equal(register(next,'r','a',batch),'replayed')
-    assert.equal(withdraw(next,'r','a',batch,'two'),'CANCELLED')
+    assert.throws(()=>withdraw(next,'r','a',batch,'two'),/CONTROLLER_BUSY/)
+    assert.equal(withdraw(db,'r','a',batch,'two'),'CANCELLED')
     db.close()
     recover(next)
     inspect(dir,'A','UNKNOWN')
@@ -821,7 +946,7 @@ if (process.argv[2] === '--fixture-child') {
     })
   }
 
-  test('abandoned delivery cannot hide earlier evidence or lose the first error', t=>{
+  test('abandoned delivery cannot hide earlier evidence or lose the first error', async t =>{
     const dir = fixture(t)
     const db = open(dir)
     seed(db,'r','a',[['A','one'],['B','two'],['C','three']])
@@ -836,9 +961,136 @@ if (process.argv[2] === '--fixture-child') {
     assert.throws(()=>dispatch(db,dir,'C',1,true,()=>{ throw failure }),e=>
       e instanceof AggregateError && e.cause===failure && e.errors[1].errcode===13)
     db.close()
-    child(dir,'C')
+    await child(dir,'C')
     inspect(dir,'C','UNKNOWN')
     assert.deepEqual(['A','B','C'].map(id=>hits(dir,id)),[0,0,0])
+  })
+
+  // An actual worker process is already alive before the host changes. A
+  // barrier is outside the engine transaction and never counts as a check.
+  for (const mode of ['auto','manual']) {
+    for (const stage of mode==='auto'?['before','intent','after']:['before','after']) {
+      test('live host '+mode+' '+stage, async t=>{
+        for (const event of ['normal','committed','full','cold','gone']) {
+          const dir = fixture(t)
+          const db = open(dir)
+          seed(db,'r','a',[['A','one',mode==='auto'?'QUEUED':'HANDOFF']])
+          db.close()
+          const trace = await child(dir,'A','pause-'+mode+'-'+stage,()=>{
+            if (event==='committed') revoke(dir,'r','one')
+            if (event==='full') assert.throws(()=>revoke(dir,'r','one',
+              host=>limitPages(host,'INSERT ON revoked')),{errcode:13})
+            if (event==='cold') hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
+            if (event==='gone') hosts.delete(dir)
+          })
+          const label = [mode,stage,event].join(' ')
+          assert.equal(trace.filter(x=>x==='barrier').length,1,label)
+          assert.equal(trace.at(-1),'check',label)
+          const manual = mode==='manual'
+          const granted = event==='normal' || stage==='after'
+          const read = new DatabaseSync(join(dir,'local.db'),{readOnly:true})
+          try {
+            assert.equal(read.prepare(manual ? 'SELECT count(handoff) AS n FROM targets'
+              : 'SELECT count(*) AS n FROM dispatches').get().n,Number(granted),label)
+          } finally {
+            read.close()
+          }
+          assert.equal(hits(dir,'A'),Number(!manual && event==='normal'),label)
+          assert.deepEqual(disclosures(dir,'A'),manual && event==='normal'?['manual-A']:[],label)
+          if (stage==='after' && event!=='normal') inspect(dir,'A',manual?'HANDOFF':'UNKNOWN')
+        }
+      })
+    }
+  }
+
+  test('lost or mismatched host replies veto the final delivery', async t=>{
+    for (const reply of ['disconnect','silent','stale','malformed']) {
+      const dir = fixture(t)
+      const db = open(dir)
+      seed(db,'r','a',[['A','one']])
+      db.close()
+      const trace = await child(dir,'A','pause-auto-after',()=>{},reply)
+      assert.deepEqual(trace,['check','check','barrier','check'],reply)
+      assert.equal(hits(dir,'A'),0,reply)
+      inspect(dir,'A','UNKNOWN')
+      await child(dir,'A')
+      assert.equal(hits(dir,'A'),0,reply)
+    }
+  })
+
+  test('every mutation requires the controller, including stop and evidence', t=>{
+    const dir = fixture(t)
+    const owner = open(dir)
+    const batch = [['A','one'],['B','two'],['C','three']]
+    seed(owner,'r','a',batch)
+    assert.ok(claim(owner,'A',0))
+    assert.ok(claim(owner,'C',0))
+    assert.ok(dispatch(owner,dir,'C',1,true))
+    const other = open(dir)
+    assert.equal(other.acquire(),false)
+    const raw = new DatabaseSync(join(dir,'local.db'))
+    try {
+      assert.throws(()=>observe(raw,'C',proof('C','three')),/CONTROLLER_BUSY/)
+    } finally {
+      raw.close()
+    }
+    assert.equal(register(other,'r','a',batch),'replayed')
+    assert.throws(()=>stop(other,'A',1),/CONTROLLER_BUSY/)
+    assert.throws(()=>withdraw(other,'r','a',batch,'two'),/CONTROLLER_BUSY/)
+    assert.throws(()=>observe(other,'C',proof('C','three')),/CONTROLLER_BUSY/)
+    inspect(dir,'A','IN_FLIGHT')
+    inspect(dir,'B','QUEUED')
+    assert.equal(other.prepare('SELECT count(*) AS n FROM observations').get().n,0)
+    // Host revocation remains independent. Route the stop to the current owner.
+    revoke(dir,'r','one')
+    assert.equal(dispatch(owner,dir,'A',1,true),false)
+    assert.equal(withdraw(owner,'r','a',batch,'two'),'CANCELLED')
+    owner.close()
+    recover(other)
+    assert.ok(observe(other,'C',proof('C','three')))
+    other.close()
+    assert.deepEqual(['A','B','C'].map(id=>hits(dir,id)),[0,0,1])
+  })
+
+  test('host pause does not cancel an unrelated subject with a live intent', async t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    const batch = [['A','one'],['B','two']]
+    seed(db,'r','a',batch)
+    db.close()
+    await child(dir,'B','pause-auto-intent',()=>{
+      assert.throws(()=>revoke(dir,'r','one',h=>limitPages(h,'INSERT ON revoked')),{errcode:13})
+    })
+    revoke(dir,'r','one')
+    const next = open(dir)
+    recover(next)
+    assert.equal(withdraw(next,'r','a',batch,'one'),'CANCELLED')
+    inspect(dir,'B','NOT_SENT')
+    const row = next.prepare("SELECT stopped,version FROM targets WHERE id='B'").get()
+    assert.equal(row.stopped,0)
+    assert.equal(row.version,2)
+    assert.equal(hits(dir,'B'),0)
+    const prior = ['C','two','QUEUED',VIDEO,'B',row.version]
+    assert.throws(()=>seed(next,'early','early-a',[prior]),/TRANSFER_BLOCKED/)
+    assert.ok(stop(next,'B',row.version))
+    assert.equal(seed(next,'next','next-a',[[...prior.slice(0,5),row.version+1]]),'created')
+    next.close()
+    await child(dir,'C')
+    assert.deepEqual(['A','B','C'].map(id=>hits(dir,id)),[0,0,1])
+  })
+
+  test('an earlier grant cannot be changed by a denied repeat',t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    seed(db,'r','a',[['A','one']])
+    assert.ok(claim(db,'A',0))
+    assert.ok(dispatch(db,dir,'A',1,true))
+    assert.equal(dispatch(db,dir,'A',1,false),false)
+    const row = db.prepare("SELECT state,stopped,version FROM targets WHERE id='A'").get()
+    assert.deepEqual([row.state,row.stopped,row.version],['IN_FLIGHT',0,1])
+    assert.ok(observe(db,'A',proof('A','one')))
+    db.close()
+    assert.equal(hits(dir,'A'),1)
   })
 
   test('recovery interrupts both kinds of pending delivery', t=>{
@@ -855,7 +1107,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.deepEqual(disclosures(dir,'B'),[])
   })
 
-  test('a competing process cannot recover a live controller',t=>{
+  test('a competing process cannot recover a live controller', async t =>{
     const dir = fixture(t)
     const db = open(dir)
     seed(db,'r','a',[['A','one'],['B','two'],['C','three','HANDOFF']])
@@ -864,19 +1116,19 @@ if (process.argv[2] === '--fixture-child') {
     assert.throws(()=>recover(other),/CONTROLLER_BUSY/)
     assert.throws(()=>beginHandoff(other,'C',0),/CONTROLLER_BUSY/)
     other.close()
-    child(dir,'B','busy')
+    competitor(dir,'B')
     inspect(dir,'A','IN_FLIGHT')
     assert.equal(hits(dir,'B'),0)
-    assert.ok(dispatch(db,dir,'A',1,true,()=>child(dir,'B','busy')))
+    assert.ok(dispatch(db,dir,'A',1,true,()=>competitor(dir,'B')))
     assert.equal(hits(dir,'B'),0)
     db.close()
-    child(dir,'B')
+    await child(dir,'B')
     inspect(dir,'A','UNKNOWN')
     inspect(dir,'B','PUBLISHED')
     assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[1,1])
   })
 
-  test('host write failure blocks workers until the exact revocation commits', t=>{
+  test('host write failure blocks workers until the exact revocation commits', async t =>{
     const dir = fixture(t)
     const batch = [['A','one'],['B','two','HANDOFF'],['C','three']]
     const db = open(dir)
@@ -890,20 +1142,20 @@ if (process.argv[2] === '--fixture-child') {
     revoke(dir,'r','two')
     assert.equal(claim(db,'A',0),false)
     db.close()
-    child(dir,'A')
-    child(dir,'C')
+    await child(dir,'A')
+    await child(dir,'C')
     assert.deepEqual([hits(dir,'A'),hits(dir,'C')],[0,0])
     revoke(dir,'r','one')
     const retry = open(dir)
     assert.equal(withdraw(retry,'r','a',batch,'one'),'CANCELLED')
     assert.equal(withdraw(retry,'r','a',batch,'two'),'CANCELLED')
     retry.close()
-    child(dir,'C')
+    await child(dir,'C')
     assert.deepEqual([hits(dir,'A'),hits(dir,'C')],[0,1])
     assert.deepEqual(disclosures(dir,'B'),[])
   })
 
-  test('cold host cannot inherit eligibility from stored approvals',t=>{
+  test('cold host cannot inherit eligibility from stored approvals', async t =>{
     const dir = fixture(t)
     const db = open(dir)
     const batch = [['A','one'],['B','two','HANDOFF']]
@@ -913,7 +1165,7 @@ if (process.argv[2] === '--fixture-child') {
     db.close()
     // Both the old process and its volatile pending set have gone away.
     hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
-    child(dir,'A')
+    await child(dir,'A')
     assert.equal(hits(dir,'A'),0)
     const next = open(dir)
     recover(next)
@@ -924,7 +1176,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(withdraw(next,'delayed','a2',[['C','three']],'three'),'WITHDRAWN')
     assert.equal(seed(next,'fresh','a3',[['D','one','QUEUED',VIDEO,'A',1]]),'created')
     next.close()
-    child(dir,'D')
+    await child(dir,'D')
     assert.deepEqual([hits(dir,'A'),hits(dir,'D')],[0,1])
   })
 
@@ -1230,7 +1482,7 @@ if (process.argv[2] === '--fixture-child') {
     db.close()
   })
 
-  test('host revocation preceding a delayed confirmation blocks the whole batch', t => {
+  test('host revocation preceding a delayed confirmation blocks the whole batch', async t => {
     const dir = fixture(t)
     const batch = [['A','one'],['B','two']]
     const db = open(dir)
@@ -1245,12 +1497,12 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(withdraw(delayed,'r','a',batch,'two'),'WITHDRAWN')
     assert.equal(register(delayed,'r','a',batch),'WITHDRAWN')
     delayed.close()
-    child(dir,'A')
-    child(dir,'B')
+    await child(dir,'A')
+    await child(dir,'B')
     assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[0,0])
   })
 
-  test('a stale positive eligibility result cannot outlive revocation', t => {
+  test('a stale positive eligibility result cannot outlive revocation', async t => {
     const dir = fixture(t)
     const db = open(dir)
     const batch = [['A','one'],['B','two']]
@@ -1263,12 +1515,12 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(dispatch(db,dir,'A',1,old),false)
     inspect(dir,'A','NOT_SENT')
     db.close()
-    child(dir,'A')
-    child(dir,'B')
+    await child(dir,'A')
+    await child(dir,'B')
     assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[0,1])
   })
 
-  test('revocation cannot commit in the middle of the dispatch decision', t => {
+  test('revocation cannot commit in the middle of the dispatch decision', async t => {
     const dir = fixture(t)
     const db = open(dir)
     seed(db,'r','a',[['A','one']])
@@ -1288,12 +1540,12 @@ if (process.argv[2] === '--fixture-child') {
     revoke(dir,'r','one')
     assert.equal(withdraw(db,'r','a',[['A','one']],'one'),'UNKNOWN')
     db.close()
-    child(dir,'A')
+    await child(dir,'A')
     inspect(dir,'A','UNKNOWN')
     assert.equal(hits(dir,'A'),0)
   })
 
-  test('pending manual delivery can be cancelled without creating a handoff', t => {
+  test('pending manual delivery can be cancelled without creating a handoff', async t => {
     const dir = fixture(t)
     const db = open(dir)
     const batch = [['A','one','HANDOFF']]
@@ -1305,12 +1557,12 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(db.prepare('SELECT handoff FROM targets').get().handoff,null)
     seed(db,'r2','a2',[['B','one','QUEUED',VIDEO,'A',1]])
     db.close()
-    child(dir,'A')
-    child(dir,'B')
+    await child(dir,'A')
+    await child(dir,'B')
     assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[0,1])
   })
 
-  test('manual disclosure checks mode, version, authorization, dispute and owner', t => {
+  test('manual disclosure checks mode, version, authorization, dispute and owner', async t => {
     const dir = fixture(t)
     const db = open(dir)
     seed(db,'r','a',[['A','one','HANDOFF'],['B','two'],['C','three','HANDOFF'],
@@ -1326,7 +1578,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(db.prepare('SELECT count(*) AS n FROM targets WHERE handoff IS NOT NULL').get().n,0)
     assert.ok(beginHandoff(db,'A',0))
     db.close()
-    child(dir,'A')
+    await child(dir,'A')
     const restarted = open(dir)
     assert.equal(beginHandoff(restarted,'A',1),false)
     assert.deepEqual(restarted.prepare('SELECT handoff FROM targets WHERE handoff IS NOT NULL')
@@ -1337,14 +1589,14 @@ if (process.argv[2] === '--fixture-child') {
     restarted.close()
   })
 
-  test('SQLITE_FULL before handoff commits grants no disclosure', t => {
+  test('SQLITE_FULL before handoff commits grants no disclosure', async t => {
     const dir = fixture(t)
     const db = open(dir)
     seed(db,'r','a',[['A','one','HANDOFF']])
     limitPages(db,'UPDATE OF handoff ON targets')
     assert.throws(()=>beginHandoff(db,'A',0),{errcode:13})
     db.close()
-    child(dir,'A')
+    await child(dir,'A')
     inspect(dir,'A','HANDOFF_PENDING')
     const recovered = open(dir)
     assert.equal(recovered.prepare('SELECT handoff FROM targets').get().handoff,null)
@@ -1354,18 +1606,18 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(hits(dir,'A'),0)
   })
 
-  test('host revocation is checked again after intent, independently of the stop message', t => {
+  test('host revocation is checked again after intent, independently of the stop message', async t => {
     const dir = fixture(t)
     const db = open(dir)
     seed(db,'r','a',[['A','one']])
     db.close()
     worker(dir,'A',()=>revoke(dir,'r','one'))
-    child(dir,'A')
+    await child(dir,'A')
     inspect(dir,'A','NOT_SENT')
     assert.equal(hits(dir,'A'),0)
   })
 
-  test('SQLITE_FULL during stop keeps the host revocation effective across restart', t => {
+  test('SQLITE_FULL during stop keeps the host revocation effective across restart', async t => {
     const dir = fixture(t)
     const db = open(dir)
     const batch = [['A','one'],['B','two']]
@@ -1375,7 +1627,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.throws(()=>withdraw(db,'r','a',batch,'two'),{errcode:13})
     assert.equal(db.isTransaction,false)
     db.close()
-    child(dir,'B')
+    await child(dir,'B')
     inspect(dir,'B','QUEUED')
     assert.equal(hits(dir,'B'),0)
     const retry = open(dir)
@@ -1383,12 +1635,12 @@ if (process.argv[2] === '--fixture-child') {
     recover(retry)
     seed(retry,'r2','a2',[['C','two','QUEUED',VIDEO,'B',1]])
     retry.close()
-    child(dir,'A')
-    child(dir,'C')
+    await child(dir,'A')
+    await child(dir,'C')
     assert.deepEqual([hits(dir,'A'),hits(dir,'B'),hits(dir,'C')],[1,0,1])
   })
 
-  test('automatic rollback preserves the withdrawal error and permits a safe retry', t => {
+  test('automatic rollback preserves the withdrawal error and permits a safe retry', async t => {
     const dir = fixture(t)
     const db = open(dir)
     const batch = [['A','one']]
@@ -1404,7 +1656,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(withdraw(retry,'r','a',batch,'one'),'WITHDRAWN')
     assert.equal(register(retry,'r','a',batch),'WITHDRAWN')
     retry.close()
-    child(dir,'A')
+    await child(dir,'A')
     assert.equal(hits(dir,'A'),0)
   })
 
@@ -1429,7 +1681,7 @@ if (process.argv[2] === '--fixture-child') {
     ['dispatch','INSERT ON dispatches',false],
     ['receipt',"UPDATE OF state ON targets WHEN NEW.state='PUBLISHED'",true],
   ]) {
-    test('SQLITE_FULL during '+point+' leaves no partial facts or repeat send', t => {
+    test('SQLITE_FULL during '+point+' leaves no partial facts or repeat send', async t => {
       const dir = fixture(t)
       const db = open(dir)
       seed(db,'r','a',[['A','one']])
@@ -1446,14 +1698,14 @@ if (process.argv[2] === '--fixture-child') {
       assert.equal(db.prepare('SELECT count(*) AS n FROM observations').get().n,0)
       db.close()
       inspect(dir,'A','IN_FLIGHT')
-      child(dir,'A')
+      await child(dir,'A')
       inspect(dir,'A','UNKNOWN')
       if (accepted) {
         const recovered = open(dir)
         assert.ok(observe(recovered,'A',proof('A','one')))
         recovered.close()
       }
-      child(dir,'A')
+      await child(dir,'A')
       inspect(dir,'A',accepted?'PUBLISHED':'UNKNOWN')
       assert.equal(hits(dir,'A'),Number(accepted))
     })
@@ -1515,7 +1767,7 @@ if (process.argv[2] === '--fixture-child') {
     db.close()
   })
 
-  test('stop between intent and dispatch is durable, revoked eligibility also blocks', t => {
+  test('stop between intent and dispatch is durable, revoked eligibility also blocks', async t => {
     const dir = fixture(t)
     const initial = open(dir)
     seed(initial,'r','a',[['A','one'],['B','two'],['C','three']])
@@ -1532,7 +1784,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(db.prepare('SELECT count(*) AS n FROM dispatches').get().n,0)
     db.close()
     for (const id of ['A','B']) {
-      child(dir,id)
+      await child(dir,id)
       inspect(dir,id,'NOT_SENT')
       assert.equal(hits(dir,id),0)
     }
@@ -1591,7 +1843,7 @@ if (process.argv[2] === '--fixture-child') {
     db.close()
   })
 
-  test('transfer checks ownership and version, rolls back, never revives the old sender', t => {
+  test('transfer checks ownership and version, rolls back, never revives the old sender', async t => {
     const dir = fixture(t)
     const db = open(dir)
     seed(db,'r','a',[['A','one'],['Z','two']])
@@ -1607,15 +1859,15 @@ if (process.argv[2] === '--fixture-child') {
     assert.throws(()=>seed(db,'r3','a3',[['D',...next.slice(1)]]),/TRANSFER_BLOCKED/)
     assert.equal(dispatch(db,dir,'A',1,true),false)
     db.close()
-    child(dir,'A')
-    child(dir,'B')
+    await child(dir,'A')
+    await child(dir,'B')
     inspect(dir,'A','NOT_SENT')
     inspect(dir,'B','PUBLISHED')
     assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[0,1])
   })
 
   for (const timing of ['queued','claimed','sent']) {
-    test('contradictory old evidence freezes successor when '+timing, t => {
+    test('contradictory old evidence freezes successor when '+timing, async t => {
       const dir = fixture(t)
       const db = open(dir)
       seed(db,'r','a',[['A','one']])
@@ -1637,7 +1889,7 @@ if (process.argv[2] === '--fixture-child') {
         assert.throws(()=>seed(db,'r3','a3',[next]),/TRANSFER_BLOCKED/)
       }
       db.close()
-      child(dir,'B')
+      await child(dir,'B')
       inspect(dir,'B',({queued:'QUEUED',claimed:'NOT_SENT',sent:'UNKNOWN'})[timing])
       assert.equal(hits(dir,'B'),timing==='sent'?1:0)
     })
@@ -1669,7 +1921,7 @@ if (process.argv[2] === '--fixture-child') {
     db.close()
   })
 
-  test('one operation with conflicting works keeps both observations across restart', t => {
+  test('one operation with conflicting works keeps both observations across restart', async t => {
     const dir = fixture(t)
     const initial = open(dir)
     seed(initial,'r','a',[['A','one']])
@@ -1679,7 +1931,7 @@ if (process.argv[2] === '--fixture-child') {
     const changed = {...proof('A','one'),work:'other'}
     for (let i=0; i<2; i++) assert.equal(observe(db,'A',changed),false)
     db.close()
-    child(dir,'A')
+    await child(dir,'A')
     const again = open(dir)
     assert.equal(again.prepare('SELECT disputed FROM targets').get().disputed,1)
     assert.equal(again.prepare('SELECT count(*) AS n FROM observations').get().n,2)
@@ -1688,14 +1940,14 @@ if (process.argv[2] === '--fixture-child') {
     again.close()
   })
 
-  test('a late receipt after stop needs the original operation and account', t => {
+  test('a late receipt after stop needs the original operation and account', async t => {
     const dir = fixture(t)
     const db = open(dir)
     seed(db,'r','a',[['A','one'],['B','two']])
     db.close()
-    child(dir,'A')
-    child(dir,'B','accepted')
-    child(dir,'B','boot')
+    await child(dir,'A')
+    await child(dir,'B','accepted')
+    await child(dir,'B','boot')
     const restarted = open(dir)
     restarted.exec("UPDATE targets SET stopped=1,version=version+1 WHERE id='B'")
     const ok = proof('B','two')
@@ -1707,7 +1959,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(observe(restarted,'B',ok),false)
     assert.equal(restarted.prepare("SELECT stopped FROM targets WHERE id='B'").get().stopped,1)
     restarted.close()
-    child(dir,'B')
+    await child(dir,'B')
     inspect(dir,'B','PUBLISHED')
     assert.equal(hits(dir,'B'),1)
   })
