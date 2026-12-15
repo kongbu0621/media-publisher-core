@@ -13,3 +13,13 @@
 ## 首个验收场景
 
 假平台甲已核实发布，乙收到提交后丢失响应。重启并核对四次，两个平台各自的最终提交次数都应保持为一次。
+
+## 设计文档
+
+| 文档 | 关注点 |
+| --- | --- |
+| [需求](docs/REQUIREMENTS.md) | 逐目标执行与防止重复提交 |
+| [架构](docs/ARCHITECTURE.md) | 持久化动作、状态迁移与适配器接口 |
+| [实施方案](docs/IMPLEMENTATION.md) | 故障注入、重启核对与升级回退 |
+
+设计中的公共依赖为 [media-platform-specs](https://github.com/kongbu0621/media-platform-specs) 与 [async-resource-scope](https://github.com/kongbu0621/async-resource-scope)。
