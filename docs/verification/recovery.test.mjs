@@ -49,8 +49,15 @@ function open(dir) {
 const hosts = new Map()
 function liveEpoch(dir) {
   const instance = hosts.get(dir)
-  return instance && !instance.pending.size ? instance.epoch : null
+  return instance && !instance.pending.size && instance.ready ? instance.epoch : null
 }
+
+// A synthetic upstream journal, outside the host's failure domain in the
+// model only. Never create or reset either inbox during recovery.
+const receiptColumns = `(
+  id TEXT NOT NULL, op TEXT NOT NULL, platform TEXT NOT NULL, subject TEXT NOT NULL,
+  work TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL, digest TEXT PRIMARY KEY
+) STRICT`
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'publish-contract-'))
@@ -60,6 +67,7 @@ function fixture(t) {
     suspended.delete(dir)
     rmSync(dir, { recursive: true, force: true })
   })
+  withProducer(dir,p=>p.exec('CREATE TABLE outbox '+receiptColumns))
   const remote = new DatabaseSync(join(dir, 'observed.db'))
   // No receiver uniqueness. A second dispatch always increments the count.
   remote.exec('CREATE TABLE hits(id TEXT, op TEXT); CREATE TABLE deliveries(id TEXT, handoff TEXT)')
@@ -70,12 +78,10 @@ function fixture(t) {
       starts INTEGER NOT NULL,expires INTEGER NOT NULL,epoch TEXT NOT NULL,payload TEXT NOT NULL) STRICT;
     CREATE TABLE clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1), tick INTEGER, high INTEGER NOT NULL) STRICT;
     INSERT INTO clock VALUES(1,10,10);
-    CREATE TABLE pending_receipts(
-      id TEXT, op TEXT, platform TEXT, subject TEXT, work TEXT,
-      PRIMARY KEY(platform,subject,op,work,id)
-    ) STRICT;
+    CREATE TABLE pending_receipts `+receiptColumns+`;
     CREATE TABLE revoked(cmd TEXT,subject TEXT, PRIMARY KEY(cmd,subject)) STRICT;`)
   host.close()
+  syncSource(dir)
   const db = open(dir)
   db.exec(`
     CREATE TABLE commands(id TEXT PRIMARY KEY, approval TEXT UNIQUE NOT NULL, digest TEXT NOT NULL,
@@ -131,7 +137,7 @@ function transaction(db, fn) {
   return sqlTransaction(db,fn)
 }
 
-// Only the host calls this directly. Engine writes enter via transaction().
+// The mock host and producer call this directly. Engine writes enter via transaction().
 function sqlTransaction(db,fn) {
   if (db.isTransaction) throw Error('NESTED_TRANSACTION')
   try {
@@ -235,8 +241,12 @@ function denial(host,key,approval,digest,subjects) {
   const clock = host.prepare('SELECT tick FROM clock WHERE tick>=high').get()
   if (!clock || !(binding.starts<=clock.tick && clock.tick<binding.expires)) return 'INACTIVE'
   if (subjects.some(subject=>revoked(host,key,subject))) return 'REVOKED'
-  const pending = host.prepare("SELECT 1 FROM pending_receipts WHERE platform='sample' AND subject=? LIMIT 1")
-  if (subjects.some(subject=>pending.get(subject))) return 'PENDING_EVIDENCE'
+  // The fixture can read both local journals. No network call under a lock.
+  // Never trust a damaged subject to select the scope of a pending event.
+  const outstanding = sourceRows(dirname(host.location()))
+  if (outstanding.some(row=>subjects.includes(row.subject))) return 'PENDING_EVIDENCE'
+  const pending = inboxRows(host)
+  if (pending.some(row=>subjects.includes(row.subject))) return 'PENDING_EVIDENCE'
   return null
 }
 
@@ -464,27 +474,93 @@ const {dispatch,beginHandoff} = (()=>{
   return {dispatch,beginHandoff}
 })()
 
-// This host models a trusted producer. The inbox holds input until the
-// engine commits a disposition. It never substitutes for an engine proof.
-function stageReceipt(dir,row,beforeWrite=()=>{}) {
-  const {id,op,platform,subject,work} = row
+// Snapshot the synthetic source fields once. The digest detects inconsistent
+// storage or transport. It cannot authenticate the platform or prove delivery.
+function envelope(input,expected,requireDigest=false) {
+  if (!input) return
+  const {id:declared,source,status,op,platform,subject,work,digest:claimed} = input
+  const id = expected===undefined ? declared : expected
+  const receipt = {id,op,platform,subject,work,source,status}
+  if (receipt.source!=='platform' || receipt.status!=='PUBLISHED' ||
+      (declared!==undefined && declared!==id) || ![id,work,op,platform,subject].every(identifier) ||
+      op!=='op-'+id || platform!=='sample') return
+  const digest = sha256(JSON.stringify(['receipt-v1',id,op,platform,subject,work,source,status]))
+  if ((requireDigest || claimed!==undefined) && claimed!==digest) return
+  return Object.freeze({...receipt,digest})
+}
+
+function stored(row) {
+  const receipt = envelope(row,undefined,true)
+  if (!receipt) throw Error('RECEIPT_INTEGRITY')
+  return receipt
+}
+
+function withProducer(dir,fn) {
+  const source = new DatabaseSync(join(dir,'producer.db'))
+  try { return fn(source) } finally { source.close() }
+}
+
+function sourceRows(dir) {
+  return withProducer(dir,p=>p.prepare('SELECT * FROM outbox ORDER BY rowid').all().map(stored))
+}
+
+function inboxRows(host) {
+  return host.prepare('SELECT * FROM pending_receipts ORDER BY rowid').all().map(stored)
+}
+
+function retainSource(dir,row) {
+  const receipt = envelope(row)
+  if (!receipt) throw Error('INVALID_RECEIPT')
+  withProducer(dir,p=>sqlTransaction(p,()=>{
+    p.prepare('INSERT INTO outbox VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(digest) DO NOTHING')
+      .run(...Object.values(receipt))
+    stored(p.prepare('SELECT * FROM outbox WHERE digest=?').get(receipt.digest))
+  }))
+  return receipt
+}
+
+function staged(host,receipt) {
+  const row = host.prepare('SELECT * FROM pending_receipts WHERE digest=?').get(receipt.digest)
+  if (!row) throw Error('RECEIPT_NOT_STAGED')
+  return stored(row)
+}
+
+// A trusted producer retains the input before IPC. The host acknowledges it
+// only after committing and reading back the exact envelope. No shared commit.
+function acceptRetained(dir,row,beforeWrite=()=>{}) {
+  const receipt = stored(row)
+  const key = receipt.digest
   const pending = hosts.get(dir)?.pending
-  const key = JSON.stringify(['receipt',id,op,platform,subject,work])
+  withProducer(dir,p=>stored(p.prepare('SELECT * FROM outbox WHERE digest=?').get(key)))
   pending?.add(key)
   const host = new DatabaseSync(join(dir,'host.db'))
   try {
     beforeWrite(host)
     sqlTransaction(host,()=>{
-      host.prepare('INSERT INTO pending_receipts VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING')
-        .run(id,op,platform,subject,work)
-      if (!host.prepare(`SELECT 1 FROM pending_receipts
-        WHERE id=? AND op=? AND platform=? AND subject=? AND work=?`)
-        .get(id,op,platform,subject,work)) throw Error('RECEIPT_NOT_STAGED')
+      host.prepare('INSERT INTO pending_receipts VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(digest) DO NOTHING')
+        .run(...Object.values(receipt))
+      staged(host,receipt)
     })
-    pending?.delete(key)
   } finally {
     host.close()
   }
+  withProducer(dir,p=>sqlTransaction(p,()=>{
+    if (p.prepare('DELETE FROM outbox WHERE digest=?').run(key).changes!==1)
+      throw Error('SOURCE_NOT_ACKNOWLEDGED')
+  }))
+  pending?.delete(key)
+}
+
+function stageReceipt(dir,row,beforeWrite) {
+  acceptRetained(dir,retainSource(dir,row),beforeWrite)
+}
+
+function syncSource(dir) {
+  const instance = hosts.get(dir)
+  instance.ready = false
+  for (const row of sourceRows(dir)) acceptRetained(dir,row)
+  if (sourceRows(dir).length) throw Error('SOURCE_NOT_DRAINED')
+  instance.ready = true
 }
 
 function matchReceipt(db,id,receipt) {
@@ -496,53 +572,58 @@ function matchReceipt(db,id,receipt) {
 }
 
 function observe(db,id,input) {
-  if (!input) return false
-  const {source,status,op,platform,subject,work} = input
-  const receipt = {id,source,status,op,platform,subject,work}
-  if (receipt.source!=='platform' || receipt.status!=='PUBLISHED' ||
-      ![id,work,op,platform,subject].every(identifier)) return false
+  if (!identifier(id)) return false
+  const receipt = envelope(input,id)
+  if (!receipt) return false
+  if (isMainThread) stageReceipt(dirname(db.location()),receipt)
+  else {
+    retainSource(dirname(db.location()),receipt)
+    exitAt('retained')
+    if (!askHost('receipt',receipt)) throw Error('RECEIPT_NOT_STAGED')
+  }
+  exitAt('staged')
+  // Mutable engine rows may be missing or temporarily inconsistent.
   const matched = matchReceipt(db,id,receipt)
   if (!matched) return false
-  if (isMainThread) stageReceipt(dirname(db.location()),receipt)
-  else if (!askHost('receipt',receipt)) throw Error('RECEIPT_NOT_STAGED')
-  exitAt('staged')
   return consumeReceipt(db,receipt)
 }
 
-function recordReceipt(db,receipt) {
+function consumeReceipt(db,input) {
+  const candidate = envelope(input)
+  if (!candidate) throw Error('INVALID_RECEIPT')
+  const receipt = withHost(db,h=>staged(h,candidate))
   const {id,op,work,platform,subject} = receipt
-  const matched = matchReceipt(db,id,receipt)
-  if (!matched) throw Error('RECEIPT_MISMATCH')
-  const added = db.prepare('INSERT INTO observations VALUES(?,?) ON CONFLICT DO NOTHING').run(op,work)
-  if (!added.changes) {
-    if (!db.prepare('SELECT 1 FROM observations WHERE op=? AND work=?').get(op,work))
-      throw Error('MISSING_OBSERVATION')
-    return false
+  function recordReceipt() {
+    const matched = matchReceipt(db,id,receipt)
+    if (!matched) throw Error('RECEIPT_MISMATCH')
+    const added = db.prepare('INSERT INTO observations VALUES(?,?) ON CONFLICT DO NOTHING').run(op,work)
+    if (!added.changes) {
+      if (!db.prepare('SELECT 1 FROM observations WHERE op=? AND work=?').get(op,work))
+        throw Error('MISSING_OBSERVATION')
+      return false
+    }
+    const collision = db.prepare(`SELECT 1 FROM observations o JOIN actions a USING(op)
+      JOIN targets t ON a.id=t.id WHERE t.platform=? AND t.subject=?
+      AND ((o.work=? AND o.op!=?) OR (o.op=? AND o.work!=?))`).get(platform,subject,work,op,op,work)
+    if (collision || !matched.sent || matched.disputed || !['IN_FLIGHT','UNKNOWN'].includes(matched.state)) {
+      // Keep the evidence and freeze all affected video histories, including
+      // successors that have acquired the guard since the original intent.
+      db.prepare(`UPDATE targets SET disputed=1,version=version+1
+        WHERE platform=? AND subject=? AND disputed=0 AND asset IN (
+          SELECT t.asset FROM observations o JOIN actions a USING(op) JOIN targets t ON a.id=t.id
+          WHERE t.platform=? AND t.subject=? AND (o.work=? OR o.op=?)
+        )`).run(platform,subject,platform,subject,work,op)
+      return false
+    }
+    db.prepare('INSERT INTO proofs VALUES(?,?,?,?)').run(op,work,platform,subject)
+    db.prepare("UPDATE targets SET state='PUBLISHED',version=version+1 WHERE id=?").run(id)
+    return true
   }
-  const collision = db.prepare(`SELECT 1 FROM observations o JOIN actions a USING(op)
-    JOIN targets t ON a.id=t.id WHERE t.platform=? AND t.subject=?
-    AND ((o.work=? AND o.op!=?) OR (o.op=? AND o.work!=?))`).get(platform,subject,work,op,op,work)
-  if (collision || !matched.sent || matched.disputed || !['IN_FLIGHT','UNKNOWN'].includes(matched.state)) {
-    // Keep the evidence and freeze all affected video histories, including
-    // successors that have acquired the guard since the original intent.
-    db.prepare(`UPDATE targets SET disputed=1,version=version+1
-      WHERE platform=? AND subject=? AND disputed=0 AND asset IN (
-        SELECT t.asset FROM observations o JOIN actions a USING(op) JOIN targets t ON a.id=t.id
-        WHERE t.platform=? AND t.subject=? AND (o.work=? OR o.op=?)
-      )`).run(platform,subject,platform,subject,work,op)
-    return false
-  }
-  db.prepare('INSERT INTO proofs VALUES(?,?,?,?)').run(op,work,platform,subject)
-  db.prepare("UPDATE targets SET state='PUBLISHED',version=version+1 WHERE id=?").run(id)
-  return true
-}
 
-function consumeReceipt(db,receipt) {
-  const {id,op,work,platform,subject} = receipt
   // A duplicate and a dispute both return false. Acknowledge only a durable
   // disposition, including the freeze of all related owners on a conflict.
   const published = transaction(db,()=>{
-    const result = recordReceipt(db,receipt)
+    const result = recordReceipt()
     const recorded = db.prepare(`SELECT t.disputed FROM observations o JOIN actions a USING(op)
       JOIN targets t ON t.id=a.id LEFT JOIN proofs p ON p.op=o.op AND p.work=o.work
       WHERE o.op=? AND o.work=? AND t.id=? AND t.platform=? AND t.subject=?
@@ -561,15 +642,15 @@ function consumeReceipt(db,receipt) {
   exitAt('recorded')
   withHost(db,host=>sqlTransaction(host,()=>{
     const ack = host.prepare(`DELETE FROM pending_receipts
-      WHERE id=? AND op=? AND platform=? AND subject=? AND work=?`)
-      .run(id,op,platform,subject,work)
+      WHERE id=? AND op=? AND platform=? AND subject=? AND work=? AND digest=?`)
+      .run(id,op,platform,subject,work,receipt.digest)
     if (ack.changes!==1) throw Error('RECEIPT_NOT_ACKNOWLEDGED')
   }))
   return published
 }
 
 function drainReceipts(db) {
-  const rows = withHost(db,h=>h.prepare('SELECT * FROM pending_receipts ORDER BY rowid').all())
+  const rows = withHost(db,inboxRows)
   for (const row of rows) {
     // Keep an uncorrelatable input for review. Its account remains blocked.
     if (matchReceipt(db,row.id,row)) consumeReceipt(db,row)
@@ -742,7 +823,7 @@ async function child(dir,id,point='normal',atBarrier=()=>{},replyMode='normal') 
       // Receipt ingress runs outside both decision locks. A continuity
       // check only reads memory and never waits on either database.
       if (kind==='receipt') {
-        stageReceipt(dir,payload)
+        acceptRetained(dir,payload)
         return proc.send({seq,allow:true})
       }
       if (kind==='barrier') atBarrier()
@@ -762,7 +843,7 @@ async function child(dir,id,point='normal',atBarrier=()=>{},replyMode='normal') 
   })
   const [status,signal] = await once(proc,'exit').finally(()=>clearTimeout(timer))
   if (failure) throw failure
-  const crashed = ['before','intent','dispatch','accepted','staged','recorded','receipt','boot'].includes(point)
+  const crashed = ['before','intent','dispatch','accepted','retained','staged','recorded','receipt','boot'].includes(point)
   assert.equal(signal,null,stderr)
   assert.equal(status,crashed?42:0,stderr)
   return trace
@@ -1022,7 +1103,7 @@ if (process.argv[2]==='--competitor') {
               case 'stop': assert.ok(stop(db,'A',stage==='before' && manual ? 0 : 1)); break
               case 'dispute': db.exec("UPDATE targets SET disputed=1 WHERE id='A'"); break
               case 'guard': db.exec("DELETE FROM guards WHERE owner='A'"); break
-              case 'cold': hosts.set(dir,{epoch:randomUUID(),pending:new Set()}); break
+              case 'cold': hosts.set(dir,{epoch:randomUUID(),pending:new Set()}); syncSource(dir); break
             }
           }
           let entered = 0
@@ -1509,6 +1590,186 @@ if (process.argv[2]==='--competitor') {
     db.close()
   })
 
+  for (const mode of ['QUEUED','HANDOFF']) {
+    test('ingress retains uncorrelated facts for '+mode,t=>{
+      for (const fault of ['action','command']) {
+        const dir = fixture(t)
+        const db = transferred(dir,mode)
+        const action = fault==='action'
+        db.exec(action ? "UPDATE actions SET op='hidden' WHERE id='A'"
+          : "UPDATE commands SET payload=payload||' ' WHERE id='r'")
+        assert.equal(observe(db,'A',proof('A','one')),false)
+        assert.equal(pendingCount(db),1)
+        assert.equal(sourceRows(dir).length,0)
+        db.close()
+        const next = start(dir)
+        const tryNext = ()=>{
+          const version = next.prepare("SELECT version FROM targets WHERE id='B'").get().version
+          return mode==='HANDOFF' ? beginHandoff(next,'B',version)
+            : claim(next,'B',version) && dispatch(next,dir,'B',version+1,true)
+        }
+        assert.equal(tryNext(),false)
+        assert.equal(pendingCount(next),1)
+        assert.ok(claim(next,'C',0))
+        assert.ok(dispatch(next,dir,'C',1,true))
+        next.exec(action ? "UPDATE actions SET op='op-A' WHERE id='A'"
+          : "UPDATE commands SET payload=rtrim(payload) WHERE id='r'")
+        recover(next)
+        assert.equal(pendingCount(next),0)
+        assert.deepEqual(next.prepare('SELECT id FROM targets WHERE disputed=1 ORDER BY id').all()
+          .map(r=>r.id),['A','B'])
+        assert.equal(tryNext(),false)
+        next.close()
+        assert.deepEqual([hits(dir,'B'),hits(dir,'C')],[0,1])
+        assert.deepEqual(disclosures(dir,'B'),[])
+      }
+    })
+
+    test('source custody across host loss for '+mode,t=>{
+      const dir = fixture(t)
+      const db = start(dir)
+      seed(db,'r','a',[['A','one']])
+      assert.ok(claim(db,'A',0))
+      assert.ok(stop(db,'A',1))
+      const row = {id:'A',...proof('A','one')}
+      assert.throws(()=>stageReceipt(dir,row,h=>limitPages(h,'INSERT ON pending_receipts')),{errcode:13})
+      assert.equal(pendingCount(db),0)
+      db.close()
+      hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
+      const next = start(dir)
+      const batch = [['B','one',mode,VIDEO,'A',2]]
+      assert.throws(()=>approve(next,'next','b',batch),/HOST_UNAVAILABLE/)
+      assert.equal(sourceRows(dir).length,1)
+      syncSource(dir)
+      assert.equal(sourceRows(dir).length,0)
+      assert.equal(pendingCount(next),1)
+      approve(next,'next','b',batch)
+      assert.throws(()=>register(next,'next','b',batch),/PENDING_EVIDENCE/)
+      recover(next)
+      assert.equal(pendingCount(next),0)
+      const prior = next.prepare("SELECT version,disputed FROM targets WHERE id='A'").get()
+      assert.equal(prior.disputed,1)
+      assert.throws(()=>seed(next,'new','c',[['B','one',mode,VIDEO,'A',prior.version]]),/TRANSFER_BLOCKED/)
+      next.close()
+      assert.equal(hits(dir,'B'),0)
+      assert.deepEqual(disclosures(dir,'B'),[])
+    })
+  }
+
+  test('producer replay after exit before host notification',async t=>{
+    const dir = fixture(t)
+    const db = start(dir)
+    seed(db,'r','a',[['A','one']])
+    db.close()
+    await child(dir,'A','retained')
+    const next = start(dir)
+    inspect(dir,'A','UNKNOWN')
+    assert.equal(pendingCount(next),0)
+    assert.equal(sourceRows(dir).length,1)
+    const batch = [['B','one','HANDOFF',sha256('new')]]
+    approve(next,'new','b',batch)
+    assert.throws(()=>register(next,'new','b',batch),/PENDING_EVIDENCE/)
+    syncSource(dir)
+    recover(next)
+    inspect(dir,'A','PUBLISHED')
+    assert.equal(register(next,'new','b',batch),'created')
+    assert.equal(hits(dir,'A'),1)
+    next.close()
+  })
+
+  test('source integrity and acknowledgement survive repeated reconciliation',t=>{
+    const dir = fixture(t)
+    const db = start(dir)
+    seed(db,'r','a',[['A','one']])
+    assert.ok(claim(db,'A',0))
+    assert.ok(dispatch(db,dir,'A',1,true))
+    const row = retainSource(dir,{id:'A',...proof('A','one')})
+    withProducer(dir,p=>p.exec("UPDATE outbox SET subject='two'"))
+    assert.throws(()=>syncSource(dir),/RECEIPT_INTEGRITY/)
+    assert.equal(liveEpoch(dir),null)
+    assert.equal(pendingCount(db),0)
+    withProducer(dir,p=>p.exec(`UPDATE outbox SET subject='one';
+      CREATE TRIGGER skip BEFORE DELETE ON outbox BEGIN SELECT RAISE(IGNORE); END`))
+    assert.throws(()=>syncSource(dir),/SOURCE_NOT_ACKNOWLEDGED/)
+    assert.equal(sourceRows(dir)[0].digest,row.digest)
+    assert.equal(pendingCount(db),1)
+    hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
+    withProducer(dir,p=>p.exec('DROP TRIGGER skip'))
+    syncSource(dir)
+    syncSource(dir)
+    assert.ok(liveEpoch(dir))
+    assert.equal(sourceRows(dir).length,0)
+    assert.equal(pendingCount(db),1)
+    recover(db)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM observations').get().n,1)
+    inspect(dir,'A','PUBLISHED')
+    assert.equal(hits(dir,'A'),1)
+    db.close()
+  })
+
+  test('unavailable producer cannot signal an empty journal',t=>{
+    const dir = fixture(t)
+    withProducer(dir,p=>p.exec('ALTER TABLE outbox RENAME TO offline'))
+    assert.throws(()=>syncSource(dir))
+    assert.equal(liveEpoch(dir),null)
+    withProducer(dir,p=>p.exec('ALTER TABLE offline RENAME TO outbox'))
+    syncSource(dir)
+    assert.ok(liveEpoch(dir))
+  })
+
+  test('exact durable event required before recording a proof',t=>{
+    const dir = fixture(t)
+    const db = start(dir)
+    seed(db,'r','a',[['A','one']])
+    assert.ok(claim(db,'A',0))
+    assert.ok(dispatch(db,dir,'A',1,true))
+    const row = {id:'A',...proof('A','one')}
+    for (const diff of [{source:'user'},{status:'REVIEWING'},{op:'op-B'},{subject:' one'},{work:''},{digest:'wrong'}]) {
+      assert.throws(()=>stageReceipt(dir,{...row,...diff}),/INVALID_RECEIPT/)
+    }
+    assert.equal(observe(db,'A',{...row,id:'B'}),false)
+    assert.equal(observe(db,undefined,row),false)
+    assert.equal(sourceRows(dir).length,0)
+    assert.equal(pendingCount(db),0)
+    assert.throws(()=>acceptRetained(dir,envelope(row)),/RECEIPT_INTEGRITY/)
+    assert.ok(liveEpoch(dir))
+    assert.throws(()=>consumeReceipt(db,row),/RECEIPT_NOT_STAGED/)
+    stageReceipt(dir,row)
+    assert.throws(()=>consumeReceipt(db,{...row,work:'other'}),/RECEIPT_NOT_STAGED/)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM observations').get().n,0)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM proofs').get().n,0)
+    inspect(dir,'A','IN_FLIGHT')
+    assert.ok(consumeReceipt(db,row))
+    assert.equal(pendingCount(db),0)
+    db.close()
+  })
+
+  test('damaged inbox cannot publish or narrow the account hold',t=>{
+    for (const field of ['source','status','work','digest','subject','platform','id','op']) {
+      const dir = fixture(t)
+      const db = start(dir)
+      seed(db,'r','a',[['A','one'],['C','two']])
+      assert.ok(claim(db,'A',0))
+      assert.ok(dispatch(db,dir,'A',1,true))
+      const row = envelope(proof('A','one'),'A')
+      stageReceipt(dir,row)
+      const set = value=>withHost(db,h=>h.prepare('UPDATE pending_receipts SET '+field+'=?').run(value))
+      set('changed')
+      assert.throws(()=>claim(db,'C',0),/RECEIPT_INTEGRITY/)
+      assert.throws(()=>recover(db),/RECEIPT_INTEGRITY/)
+      assert.throws(()=>claim(db,'C',0),/RECOVERY_REQUIRED/)
+      assert.equal(pendingCount(db),1)
+      assert.equal(db.prepare('SELECT count(*) AS n FROM observations').get().n,0)
+      assert.equal(db.prepare('SELECT count(*) AS n FROM proofs').get().n,0)
+      set(row[field])
+      recover(db)
+      assert.equal(pendingCount(db),0)
+      inspect(dir,'A','PUBLISHED')
+      assert.equal(hits(dir,'A'),1)
+      db.close()
+    }
+  })
+
   // An actual worker process is already alive before the host changes. A
   // barrier is outside the engine transaction and never counts as a check.
   for (const mode of ['auto','manual']) {
@@ -1523,7 +1784,10 @@ if (process.argv[2]==='--competitor') {
             if (event==='committed') revoke(dir,'r','one')
             if (event==='full') assert.throws(()=>revoke(dir,'r','one',
               host=>limitPages(host,'INSERT ON revoked')),{errcode:13})
-            if (event==='cold') hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
+            if (event==='cold') {
+              hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
+              syncSource(dir)
+            }
             if (event==='gone') hosts.delete(dir)
           })
           const label = [mode,stage,event].join(' ')
@@ -1709,6 +1973,7 @@ if (process.argv[2]==='--competitor') {
     db.close()
     // Both the old process and its volatile pending set have gone away.
     hosts.set(dir,{epoch:randomUUID(),pending:new Set()})
+    syncSource(dir)
     await child(dir,'A')
     assert.equal(hits(dir,'A'),0)
     const next = open(dir)
