@@ -12,25 +12,33 @@ import { test } from 'node:test'
 function open(dir) {
   const db = new DatabaseSync(join(dir, 'local.db'))
   db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON')
+  // TEMP rows share the intent transaction and disappear with the controller connection.
+  db.exec('CREATE TEMP TABLE live(id TEXT PRIMARY KEY,op TEXT UNIQUE NOT NULL,version INTEGER NOT NULL) STRICT')
   return db
 }
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'publish-contract-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  t.after(() => {
+    suspended.delete(dir)
+    rmSync(dir, { recursive: true, force: true })
+  })
   const remote = new DatabaseSync(join(dir, 'observed.db'))
   // No receiver uniqueness. A second dispatch always increments the count.
   remote.exec('CREATE TABLE hits(id TEXT, op TEXT)')
   remote.close()
   // Fake host decisions are independent of the engine's command ledger.
   const host = new DatabaseSync(join(dir,'host.db'))
-  host.exec(`CREATE TABLE approvals(cmd TEXT PRIMARY KEY,approval TEXT UNIQUE NOT NULL,digest TEXT NOT NULL) STRICT;
+  host.exec(`CREATE TABLE approvals(cmd TEXT PRIMARY KEY,approval TEXT UNIQUE NOT NULL,digest TEXT NOT NULL,
+      starts INTEGER NOT NULL,expires INTEGER NOT NULL) STRICT;
+    CREATE TABLE clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1), tick INTEGER, high INTEGER NOT NULL) STRICT;
+    INSERT INTO clock VALUES(1,10,10);
     CREATE TABLE revoked(cmd TEXT,subject TEXT, PRIMARY KEY(cmd,subject)) STRICT;`)
   host.close()
   const db = open(dir)
   db.exec(`
     CREATE TABLE commands(id TEXT PRIMARY KEY, approval TEXT UNIQUE NOT NULL, digest TEXT NOT NULL,
-      withdrawn INTEGER NOT NULL CHECK(withdrawn IN (0,1))) STRICT;
+      payload TEXT NOT NULL, withdrawn INTEGER NOT NULL CHECK(withdrawn IN (0,1))) STRICT;
     CREATE TABLE targets(
       id TEXT PRIMARY KEY, cmd TEXT NOT NULL REFERENCES commands(id),
       platform TEXT NOT NULL, subject TEXT NOT NULL, asset TEXT NOT NULL,
@@ -67,13 +75,18 @@ function fixture(t) {
   return dir
 }
 
+// Single-controller model. A physical store fault suspends new decisions on
+// every connection in this process until the exclusive startup sweep succeeds.
+const suspended = new Set()
+
 function transaction(db, fn) {
-  db.exec('BEGIN IMMEDIATE')
   try {
+    db.exec('BEGIN IMMEDIATE')
     const result = fn()
     db.exec('COMMIT')
     return result
   } catch (e) {
+    if ([8,10,11,13,14,26].includes(e.errcode & 255)) suspended.add(dirname(db.location()))
     if (db.isTransaction) db.exec('ROLLBACK')
     throw e
   }
@@ -101,7 +114,8 @@ function request(key,approval,targets) {
   for (const column of [0,1]) {
     if (new Set(rows.map(row=>row[column])).size!==rows.length) throw Error('DUPLICATE_TARGET')
   }
-  return {rows,digest:sha256(JSON.stringify([approval,rows]))}
+  const payload = JSON.stringify([approval,rows])
+  return {rows,payload,digest:sha256(payload)}
 }
 
 function existing(db,key,digest) {
@@ -122,7 +136,13 @@ function withHost(db,fn) {
 
 function approve(db,key,approval,targets) {
   const {digest} = request(key,approval,targets)
-  withHost(db,host=>host.prepare('INSERT INTO approvals VALUES(?,?,?)').run(key,approval,digest))
+  withHost(db,host=>host.prepare('INSERT INTO approvals VALUES(?,?,?,10,20)').run(key,approval,digest))
+}
+
+// Test clock. A missing reading or regression below the observed high water mark
+// cannot authorize more work. The engine never advances the host clock.
+function setTime(db,tick) {
+  withHost(db,h=>h.prepare('UPDATE clock SET tick=?,high=max(high,coalesce(?,high))').run(tick,tick))
 }
 
 function seed(db,key,approval,targets) {
@@ -133,11 +153,12 @@ function seed(db,key,approval,targets) {
 // Serialize local revocation and admission. Only the engine transaction writes.
 // Acquire in one order. No adapter or receiver call runs inside either scope.
 function admit(db,fn) {
+  if (suspended.has(dirname(db.location()))) throw Error('RECOVERY_REQUIRED')
   return withHost(db,host=>transaction(host,()=>transaction(db,()=>fn(host))))
 }
 
 function approved(host,key,approval,digest) {
-  return !!host.prepare('SELECT 1 FROM approvals WHERE cmd=? AND approval=? AND digest=?')
+  return host.prepare('SELECT starts,expires FROM approvals WHERE cmd=? AND approval=? AND digest=?')
     .get(key,approval,digest)
 }
 
@@ -145,23 +166,48 @@ function revoked(host,key,subject) {
   return !!host.prepare('SELECT 1 FROM revoked WHERE cmd=? AND subject=?').get(key,subject)
 }
 
-function allowedTarget(db,host,id) {
-  const target = db.prepare(`SELECT t.cmd,t.subject,c.approval,c.digest FROM targets t
-    JOIN commands c ON c.id=t.cmd WHERE t.id=? AND c.withdrawn=0`).get(id)
-  return !!target && approved(host,target.cmd,target.approval,target.digest) &&
-    !revoked(host,target.cmd,target.subject)
+// The same policy applies to the whole batch at admission and the original
+// subject thereafter. Historical lookup and stopping do not require a live grant.
+function denial(host,key,approval,digest,subjects) {
+  const binding = approved(host,key,approval,digest)
+  if (!binding) return 'UNBOUND_APPROVAL'
+  const clock = host.prepare('SELECT tick FROM clock WHERE tick>=high').get()
+  if (!clock || !(binding.starts<=clock.tick && clock.tick<binding.expires)) return 'INACTIVE'
+  if (subjects.some(subject=>revoked(host,key,subject))) return 'REVOKED'
+  return null
 }
 
+// The mutable queue is a projection. It cannot choose the approved mode,
+// move a target to another request or redefine the subject of a withdrawal.
+function original(db,id) {
+  if (!identifier(id)) return
+  const t = db.prepare(`SELECT t.*,c.approval,c.digest,c.payload FROM targets t
+    JOIN commands c ON c.id=t.cmd WHERE t.id=? AND c.withdrawn=0`).get(id)
+  if (!t || sha256(t.payload)!==t.digest) return
+  const [approval,rows] = JSON.parse(t.payload)
+  const row = rows.find(r=>r[0]===id)
+  if (!row || t.approval!==approval || t.platform!=='sample' || t.subject!==row[1] ||
+      t.asset!==row[3] || t.prior!==row[4]) return
+  return {...t,mode:row[2]}
+}
+
+function allowedTarget(db,host,id,mode) {
+  const t = original(db,id)
+  return !!t && t.mode===mode && !denial(host,t.cmd,t.approval,t.digest,[t.subject])
+}
+
+const validVersion = v => Number.isSafeInteger(v) && v>=0 && v<Number.MAX_SAFE_INTEGER
+
 function register(db,key,approval,targets) {
-  const {rows,digest} = request(key,approval,targets)
+  const {rows,payload,digest} = request(key,approval,targets)
   const known = existing(db,key,digest)
   if (known) return known.withdrawn ? 'WITHDRAWN' : 'replayed'
   return admit(db,host=>{
     const old = existing(db,key,digest)
     if (old) return old.withdrawn ? 'WITHDRAWN' : 'replayed'
-    if (!approved(host,key,approval,digest)) throw Error('UNBOUND_APPROVAL')
-    if (rows.some(row=>revoked(host,key,row[1]))) throw Error('REVOKED')
-    db.prepare('INSERT INTO commands VALUES(?,?,?,0)').run(key,approval,digest)
+    const reason = denial(host,key,approval,digest,rows.map(row=>row[1]))
+    if (reason) throw Error(reason)
+    db.prepare('INSERT INTO commands VALUES(?,?,?,?,0)').run(key,approval,digest,payload)
     for (const [id,subject,mode,asset,prior,expected] of rows) {
       db.prepare('INSERT INTO targets(id,cmd,platform,subject,asset,state,prior) VALUES(?,?,?,?,?,?,?)')
         .run(id,key,'sample',subject,asset,mode==='HANDOFF'?'HANDOFF_PENDING':mode,prior)
@@ -170,10 +216,11 @@ function register(db,key,approval,targets) {
         continue
       }
       // This fixture models only a cancelled queue entry or a stopped unsent final intent.
+      if (!original(db,prior)) throw Error('TRANSFER_BLOCKED')
       const moved = db.prepare(`UPDATE guards SET owner=?
         WHERE platform='sample' AND subject=? AND asset=? AND owner=?
         AND EXISTS(SELECT 1 FROM targets t WHERE t.id=guards.owner AND t.version=?
-          AND t.stopped=1 AND t.disputed=0
+          AND t.stopped=1 AND t.disputed=0 AND t.handoff IS NULL
           AND ((t.state='CANCELLED' AND NOT EXISTS(SELECT 1 FROM actions WHERE id=t.id))
             OR (t.state='NOT_SENT' AND EXISTS(SELECT 1 FROM actions WHERE id=t.id AND step='FINAL_SUBMIT'))))
         AND NOT EXISTS(SELECT 1 FROM actions a LEFT JOIN dispatches d USING(op)
@@ -187,14 +234,17 @@ function register(db,key,approval,targets) {
 
 function claim(db,id,version) {
   return admit(db,host=>{
-    if (!allowedTarget(db,host,id)) return false
+    if (!validVersion(version) || !allowedTarget(db,host,id,'QUEUED')) return false
     const r = db.prepare(`UPDATE targets SET state='IN_FLIGHT',version=version+1
       WHERE id=? AND version=? AND stopped=0 AND disputed=0 AND state='QUEUED'
+      AND handoff IS NULL AND NOT EXISTS(SELECT 1 FROM actions WHERE id=targets.id AND step!='FINAL_SUBMIT')
       AND EXISTS(SELECT 1 FROM guards WHERE owner=targets.id
         AND platform=targets.platform AND subject=targets.subject AND asset=targets.asset)`)
       .run(id,version)
     if (!r.changes) return false
-    db.prepare('INSERT INTO actions VALUES(?,?,?,?,?,?)').run('op-'+id,id,'FINAL_SUBMIT',0,0,1)
+    const op = 'op-'+id
+    db.prepare('INSERT INTO actions VALUES(?,?,?,?,?,?)').run(op,id,'FINAL_SUBMIT',0,0,1)
+    db.prepare('INSERT INTO live VALUES(?,?,?)').run(id,op,version+1)
     return true
   })
 }
@@ -203,13 +253,16 @@ function claim(db,id,version) {
 // live controller can prove a reserved intent never crossed that boundary.
 function stopCurrent(db,id,version) {
   assert.ok(db.isTransaction)
+  if (!validVersion(version) || !original(db,id)) return false
   return db.prepare(`UPDATE targets SET stopped=1, version=version+1,
     state=CASE
       WHEN state IN ('QUEUED','HANDOFF_PENDING') AND handoff IS NULL AND NOT EXISTS(SELECT 1 FROM actions WHERE id=targets.id)
         THEN 'CANCELLED'
       WHEN state='IN_FLIGHT' AND NOT EXISTS(
         SELECT 1 FROM actions JOIN dispatches USING(op) WHERE actions.id=targets.id
-      ) THEN 'NOT_SENT' ELSE state END
+      ) THEN CASE WHEN EXISTS(SELECT 1 FROM live l JOIN actions a USING(op,id)
+        WHERE l.id=targets.id AND a.step='FINAL_SUBMIT') THEN 'NOT_SENT' ELSE 'UNKNOWN' END
+      ELSE state END
     WHERE id=? AND version=? AND stopped=0`).run(id,version).changes===1
 }
 
@@ -220,8 +273,9 @@ function stop(db,id,version) {
 // A pending confirmation has no target ID yet. The same command row arbitrates
 // both arrival orders. Never register a subset of the approved batch.
 function withdraw(db,key,approval,targets,subject) {
-  const {rows,digest} = request(key,approval,targets)
-  if (!rows.some(row=>row[1]===subject)) throw Error('UNKNOWN_SUBJECT')
+  const {rows,payload,digest} = request(key,approval,targets)
+  const selected = rows.find(row=>row[1]===subject)
+  if (!selected) throw Error('UNKNOWN_SUBJECT')
   // The immutable binding is still valid for stopping after revocation.
   // No engine write lock is held while consulting the host.
   if (!existing(db,key,digest) && !withHost(db,host=>approved(host,key,approval,digest)))
@@ -229,33 +283,32 @@ function withdraw(db,key,approval,targets,subject) {
   return transaction(db, () => {
     const old = existing(db,key,digest)
     if (!old) {
-      db.prepare('INSERT INTO commands VALUES(?,?,?,1)').run(key,approval,digest)
+      db.prepare('INSERT INTO commands VALUES(?,?,?,?,1)').run(key,approval,digest,payload)
       return 'WITHDRAWN'
     }
     if (old.withdrawn) return 'WITHDRAWN'
-    const target = db.prepare(`SELECT id,version,stopped FROM targets
-      WHERE cmd=? AND platform='sample' AND subject=?`).get(key,subject)
-    if (!target) throw Error('MISSING_TARGET')
+    const target = original(db,selected[0])
+    if (!target || target.cmd!==key || target.subject!==subject) throw Error('MISSING_TARGET')
     if (!target.stopped && !stopCurrent(db,target.id,target.version)) throw Error('VERSION_CONFLICT')
     return db.prepare('SELECT state FROM targets WHERE id=?').get(target.id).state
   })
 }
 
 function dispatch(db,dir,id,version,allowed) {
-  if (allowed!==true) {
-    stop(db,id,version)
-    return false
-  }
+  if (!identifier(id) || !validVersion(version) || dir!==dirname(db.location())) return false
   const grant = admit(db,host=>{
-    if (!allowedTarget(db,host,id)) {
+    const owner = db.prepare('SELECT op FROM live WHERE id=? AND version=?').get(id,version)
+    if (!owner) return false
+    if (allowed!==true || !allowedTarget(db,host,id,'QUEUED')) {
       stopCurrent(db,id,version)
       return false
     }
     return db.prepare(`INSERT INTO dispatches(op)
       SELECT a.op FROM actions a JOIN targets t ON a.id=t.id JOIN guards g ON g.owner=t.id
       WHERE t.id=? AND t.version=? AND t.stopped=0 AND t.disputed=0
-        AND t.state='IN_FLIGHT' AND a.step='FINAL_SUBMIT'
-      ON CONFLICT(op) DO NOTHING RETURNING op`).get(id,version)
+        AND t.state='IN_FLIGHT' AND a.step='FINAL_SUBMIT' AND a.op=? AND t.handoff IS NULL
+        AND NOT EXISTS(SELECT 1 FROM actions other WHERE other.id=t.id AND other.op!=a.op)
+      ON CONFLICT(op) DO NOTHING RETURNING op`).get(id,version,owner.op)
   })
   if (!grant) return false
   exitAt('dispatch')
@@ -274,6 +327,7 @@ function observe(db,id,receipt) {
   if (!receipt || receipt.source!=='platform' || receipt.status!=='PUBLISHED' ||
       ![receipt.work,receipt.op,receipt.platform,receipt.subject].every(identifier)) return false
   return transaction(db, () => {
+    if (original(db,id)?.mode!=='QUEUED' || receipt.op!=='op-'+id) return false
     const matched = db.prepare(`SELECT t.state,t.disputed,d.op AS sent
       FROM actions a JOIN targets t ON a.id=t.id LEFT JOIN dispatches d USING(op)
       WHERE a.op=? AND a.id=? AND a.step='FINAL_SUBMIT' AND t.subject=? AND t.platform=?`)
@@ -311,7 +365,11 @@ function exitAt(point) {
 
 // All previous workers have exited. Never run this sweep beside a live controller.
 function recover(db) {
-  db.exec("UPDATE targets SET state='UNKNOWN',version=version+1 WHERE state='IN_FLIGHT'")
+  transaction(db,()=>{
+    db.exec('DELETE FROM live')
+    db.exec("UPDATE targets SET state='UNKNOWN',version=version+1 WHERE state='IN_FLIGHT'")
+  })
+  suspended.delete(dirname(db.location()))
 }
 
 function revoke(dir,key,subject) {
@@ -326,7 +384,7 @@ function revoke(dir,key,subject) {
 // The caller may expose material only on the first committed transition.
 function beginHandoff(db,id,version) {
   return admit(db,host=>{
-    if (!allowedTarget(db,host,id)) return false
+    if (!validVersion(version) || !allowedTarget(db,host,id,'HANDOFF')) return false
     return db.prepare(`UPDATE targets SET state='HANDOFF',handoff='manual-'||id,version=version+1
       WHERE id=? AND version=? AND state='HANDOFF_PENDING' AND handoff IS NULL
         AND stopped=0 AND disputed=0 AND EXISTS(SELECT 1 FROM guards WHERE owner=targets.id)
@@ -543,6 +601,204 @@ if (process.argv[2] === '--fixture-child') {
     assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[1,0])
   })
 
+  test('clearing a storage fault cannot resume execution without recovery', t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    const batch = [['A','one'],['B','two','HANDOFF'],['C','three']]
+    seed(db,'r','a',batch)
+    assert.ok(claim(db,'A',0))
+    limitPages(db,'INSERT ON dispatches')
+    assert.throws(()=>dispatch(db,dir,'A',1,true),{errcode:13})
+    db.exec('DROP TRIGGER simulate_full')
+    const next = open(dir)
+    assert.throws(()=>dispatch(db,dir,'A',1,true),/RECOVERY_REQUIRED/)
+    assert.throws(()=>beginHandoff(next,'B',0),/RECOVERY_REQUIRED/)
+    assert.throws(()=>claim(next,'C',0),/RECOVERY_REQUIRED/)
+    assert.equal(register(next,'r','a',batch),'replayed')
+    assert.equal(withdraw(next,'r','a',batch,'two'),'CANCELLED')
+    db.close()
+    recover(next)
+    inspect(dir,'A','UNKNOWN')
+    assert.equal(dispatch(next,dir,'A',1,true),false)
+    assert.equal(beginHandoff(next,'B',1),false)
+    assert.ok(claim(next,'C',0))
+    assert.ok(dispatch(next,dir,'C',1,true))
+    assert.deepEqual(['A','B','C'].map(id=>hits(dir,id)),[0,0,1])
+    next.close()
+  })
+
+  test('a dispute independently blocks an otherwise current intent',t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    seed(db,'r','a',[['A','one']])
+    assert.ok(claim(db,'A',0))
+    db.exec("UPDATE targets SET disputed=1 WHERE id='A'")
+    assert.equal(dispatch(db,dir,'A',1,true),false)
+    assert.equal(hits(dir,'A'),0)
+    db.close()
+  })
+
+  test('frozen mode survives a queue projection error in either direction', t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    seed(db,'r','a',[['A','one','HANDOFF'],['B','two'],['C','three','HANDOFF']])
+    db.exec("UPDATE targets SET state='QUEUED' WHERE id='A'")
+    db.exec("UPDATE targets SET state='HANDOFF_PENDING' WHERE id='B'")
+    db.exec("UPDATE targets SET state='QUEUED' WHERE id='C'")
+    assert.equal(beginHandoff(db,'B',0),false)
+    assert.equal(beginHandoff(db,'C',0),false)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM targets WHERE handoff IS NOT NULL').get().n,0)
+    db.close()
+    worker(dir,'A')
+    assert.equal(hits(dir,'A'),0)
+    inspect(dir,'A','QUEUED')
+  })
+
+  test('an unrelated live command cannot authorize a revoked target', t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    seed(db,'r','a',[['A','one'],['C','three']])
+    seed(db,'s','b',[['B','two']])
+    assert.ok(claim(db,'C',0))
+    for (const subject of ['one','three']) revoke(dir,'r',subject)
+    db.exec("UPDATE targets SET cmd='s' WHERE cmd='r'")
+    assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0)
+    assert.equal(claim(db,'A',0),false)
+    assert.equal(dispatch(db,dir,'C',1,true),false)
+    db.close()
+    worker(dir,'B')
+    assert.deepEqual(['A','B','C'].map(id=>hits(dir,id)),[0,1,0])
+  })
+
+  test('withdrawal resolves the frozen target and rejects a mismatched projection', t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    const batch = [['A','one'],['B','two']]
+    seed(db,'r','a',batch)
+    db.exec(`DELETE FROM guards;
+      UPDATE targets SET subject='tmp' WHERE id='A';
+      UPDATE targets SET subject='one' WHERE id='B';
+      UPDATE targets SET subject='two' WHERE id='A';
+      INSERT INTO guards SELECT platform,subject,asset,id FROM targets`)
+    assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0)
+    assert.throws(()=>withdraw(db,'r','a',batch,'one'),/MISSING_TARGET/)
+    assert.equal(stop(db,'B',0),false)
+    assert.equal(db.prepare('SELECT sum(stopped) AS n FROM targets').get().n,0)
+    db.close()
+    for (const id of ['A','B']) {
+      worker(dir,id)
+      assert.equal(hits(dir,id),0)
+    }
+  })
+
+  test('binding covers the payload bytes, asset, platform and predecessor',t=>{
+    for (const edit of [
+      "UPDATE commands SET payload=replace(payload,'HANDOFF','QUEUED')",
+      "UPDATE targets SET asset=lower(hex(zeroblob(32))) WHERE id='A'",
+      "UPDATE targets SET platform='other' WHERE id='A'",
+      "UPDATE targets SET prior='B' WHERE id='A'",
+    ]) {
+      const dir = fixture(t)
+      const db = open(dir)
+      seed(db,'r','a',[['A','one'],['B','two','HANDOFF']])
+      db.exec(`DELETE FROM guards; `+edit+'; INSERT INTO guards SELECT platform,subject,asset,id FROM targets')
+      assert.equal(claim(db,'A',0),false,edit)
+      db.close()
+      assert.equal(hits(dir,'A'),0)
+    }
+  })
+
+  test('only the live claimant can dispatch or prove an unsent intent',t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    seed(db,'r','a',[['A','one'],['B','two']])
+    assert.ok(claim(db,'A',0))
+    assert.ok(claim(db,'B',0))
+    const other = open(dir)
+    assert.equal(dispatch(other,dir,'A',1,false),false)
+    assert.equal(dispatch(other,dir,'A',1,true),false)
+    assert.ok(dispatch(db,dir,'A',1,true))
+    db.close()
+    other.close()
+    const next = open(dir)
+    // No recovery sweep yet. An execution record is not a transferable grant.
+    assert.equal(dispatch(next,dir,'B',1,true),false)
+    assert.ok(stop(next,'B',1))
+    inspect(dir,'B','UNKNOWN')
+    assert.throws(()=>seed(next,'s','b',[['C','two','QUEUED',VIDEO,'B',2]]),/TRANSFER_BLOCKED/)
+    next.close()
+    assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[1,0])
+  })
+
+  test('every action checks exact argument types and the live operation', t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    seed(db,'r','a',[['1','one'],['B','two','HANDOFF'],['C','three'],['D','four']])
+    for (const value of ['0',0n,null,-1,0.5]) {
+      assert.equal(claim(db,'1',value),false)
+      assert.equal(stop(db,'1',value),false)
+      assert.equal(beginHandoff(db,'B',value),false)
+    }
+    assert.equal(claim(db,1,0),false)
+    assert.ok(claim(db,'1',0))
+    assert.equal(dispatch(db,dir,'1','1',true),false)
+    assert.equal(dispatch(db,fixture(t),'1',1,true),false)
+    assert.ok(claim(db,'C',0))
+    db.exec("UPDATE actions SET op='wrong' WHERE id='C'")
+    assert.equal(dispatch(db,dir,'C',1,true),false)
+    assert.ok(claim(db,'D',0))
+    db.exec("UPDATE targets SET version=2 WHERE id='D'")
+    assert.equal(dispatch(db,dir,'D',2,true),false)
+    assert.equal(dispatch(db,dir,'D',1,true),false)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM dispatches').get().n,0)
+    db.close()
+    assert.deepEqual(['1','C','D'].map(id=>hits(dir,id)),[0,0,0])
+  })
+
+  test('approval window includes the start and excludes expiry or untrusted time', t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    const batch = [['A','one'],['B','two'],['C','three','HANDOFF'],['D','four']]
+    approve(db,'r','a',batch)
+    withHost(db,h=>h.exec("UPDATE approvals SET starts=11"))
+    assert.throws(()=>register(db,'r','a',batch),/INACTIVE/)
+    setTime(db,11)
+    assert.equal(register(db,'r','a',batch),'created')
+    setTime(db,19)
+    assert.ok(claim(db,'A',0))
+    assert.ok(dispatch(db,dir,'A',1,true))
+    assert.ok(claim(db,'B',0))
+    setTime(db,20)
+    assert.equal(dispatch(db,dir,'B',1,true),false)
+    inspect(dir,'B','NOT_SENT')
+    for (const tick of [20,19,null]) {
+      setTime(db,tick)
+      assert.equal(beginHandoff(db,'C',0),false)
+      assert.equal(claim(db,'D',0),false)
+    }
+    assert.equal(withdraw(db,'r','a',batch,'three'),'CANCELLED')
+    assert.equal(register(db,'r','a',batch),'replayed')
+    assert.ok(observe(db,'A',proof('A','one')))
+    db.close()
+    assert.deepEqual(['A','B','C','D'].map(id=>hits(dir,id)),[1,0,0,0])
+  })
+
+  test('a late observation requires the original binding but no active approval', t=>{
+    const dir = fixture(t)
+    const db = open(dir)
+    seed(db,'r','a',[['A','one']])
+    assert.ok(claim(db,'A',0))
+    assert.ok(dispatch(db,dir,'A',1,true))
+    revoke(dir,'r','one')
+    db.exec("UPDATE commands SET payload=payload||' '")
+    assert.equal(observe(db,'A',proof('A','one')),false)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM proofs').get().n,0)
+    db.exec('UPDATE commands SET payload=rtrim(payload)')
+    assert.ok(observe(db,'A',proof('A','one')))
+    db.close()
+    assert.equal(hits(dir,'A'),1)
+  })
+
   // All merges preserving the order within each chain. C=confirm, L=claim,
   // G=dispatch, E=receipt, H=manual release, R=host revoke, W=withdraw, X=reopen.
   function* orders(chains,prefix='') {
@@ -552,18 +808,23 @@ if (process.argv[2] === '--fixture-child') {
     }
   }
 
-  for (const [chain,total] of [['CLGE',105],['CH',30]]) {
-    test('event order oracle '+chain,t=>{
+  // T=the exact upper bound of the approval window. Preserve the original
+  // non-expiring cases as positive controls for the unaffected sibling.
+  for (const [chain,expiry,total] of [
+    ['CLGE','',105],['CH','',30],['CLGE','T',840],['CH','T',180],
+  ]) {
+    test('event order oracle '+chain+expiry,t=>{
       const seen = new Set()
-      for (const order of orders([chain,'RW','X'])) {
+      for (const order of orders([chain,'RW','X',expiry])) {
         seen.add(order)
         const before = (a,b)=>order.indexOf(a)<order.indexOf(b)
         // Compute expectations solely from positions, never from the engine.
         const manual = chain==='CH'
-        const admitted = before('C','R')
+        const active = event=>!expiry || before(event,'T')
+        const admitted = before('C','R') && active('C')
         const interrupted = before('L','X') && before('X','G')
-        const sent = !manual && before('G','R') && !interrupted
-        const released = manual && before('H','R')
+        const sent = !manual && before('G','R') && active('G') && !interrupted
+        const released = manual && before('H','R') && active('H')
         const dir = fixture(t)
         let db = open(dir)
         const batch = [['A','one'],['B','two',manual?'HANDOFF':'QUEUED']]
@@ -575,12 +836,13 @@ if (process.argv[2] === '--fixture-child') {
               case 'C':
                 if (admitted) assert.equal(register(db,'r','a',batch),'created',order)
                 else if (before('W','C')) assert.equal(register(db,'r','a',batch),'WITHDRAWN',order)
-                else assert.throws(()=>register(db,'r','a',batch),/REVOKED/,order)
+                else assert.throws(()=>register(db,'r','a',batch),active('C')?/REVOKED/:/INACTIVE/,order)
                 break
               case 'L': claim(db,'B',0); break
               case 'G': granted = dispatch(db,dir,'B',1,true); break
               case 'E': if (granted) assert.ok(observe(db,'B',proof('B','two')),order); break
               case 'H': assert.equal(beginHandoff(db,'B',0),released,order); break
+              case 'T': setTime(db,20); break
               case 'R': revoke(dir,'r','two'); break
               case 'W': withdraw(db,'r','a',batch,'two'); break
               case 'X': db.close(); db = open(dir); recover(db); break
@@ -596,7 +858,59 @@ if (process.argv[2] === '--fixture-child') {
         }
         worker(dir,'A')
         worker(dir,'B')
-        assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[Number(admitted),Number(sent)],order)
+        assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[Number(admitted && !expiry),Number(sent)],order)
+      }
+      assert.equal(seen.size,total)
+    })
+  }
+
+  // A known target uses cancel(id,version), not the lost-confirmation route.
+  // The screen holds version zero. R closes eligibility before S delivers stop.
+  for (const [chain,total] of [['LGE',60],['H',12]]) {
+    test('direct cancellation with a stale screen '+chain,t=>{
+      const seen = new Set()
+      for (const order of orders([chain,'RS','X'])) {
+        seen.add(order)
+        const before = (a,b)=>order.indexOf(a)<order.indexOf(b)
+        const manual = chain==='H'
+        const sent = !manual && before('G','R') && !(before('L','X') && before('X','G'))
+        const released = manual && before('H','R')
+        const dir = fixture(t)
+        let db = open(dir)
+        let granted = false
+        const read = ()=>db.prepare("SELECT version,stopped,handoff,state FROM targets WHERE id='B'").get()
+        try {
+          seed(db,'r','a',[['A','one'],['B','two',manual?'HANDOFF':'QUEUED']])
+          for (const event of order) {
+            switch (event) {
+              case 'L': assert.equal(claim(db,'B',0),before('L','R'),order); break
+              case 'G': granted = dispatch(db,dir,'B',1,true); break
+              case 'E': if (granted) assert.ok(observe(db,'B',proof('B','two')),order); break
+              case 'H': assert.equal(beginHandoff(db,'B',0),released,order); break
+              case 'R': revoke(dir,'r','two'); break
+              case 'X': db.close(); db = open(dir); recover(db); break
+              case 'S': {
+                const stale = before(chain[0],'R')
+                assert.equal(stop(db,'B',0),!stale,order)
+                const current = read()
+                if (!current.stopped) assert.ok(stop(db,'B',current.version),order)
+                assert.equal(stop(db,'B',read().version),false,order)
+                break
+              }
+            }
+          }
+          const last = read()
+          assert.equal(last.stopped,1,order)
+          assert.equal(!!last.handoff,released,order)
+          if (sent) assert.equal(last.state,'PUBLISHED',order)
+          if (released) assert.equal(last.state,'HANDOFF',order)
+          if (before('R',chain[0])) assert.equal(last.state,'CANCELLED',order)
+        } finally {
+          db.close()
+        }
+        worker(dir,'A')
+        worker(dir,'B')
+        assert.deepEqual([hits(dir,'A'),hits(dir,'B')],[1,Number(sent)],order)
       }
       assert.equal(seen.size,total)
     })
@@ -651,7 +965,7 @@ if (process.argv[2] === '--fixture-child') {
     const batch = [['A','one'],['B','two']]
     seed(db,'r','a',batch)
     assert.ok(claim(db,'A',0))
-    const old = withHost(db,host=>allowedTarget(db,host,'A'))
+    const old = withHost(db,host=>allowedTarget(db,host,'A','QUEUED'))
     assert.equal(old,true)
     revoke(dir,'r','one')
     assert.equal(register(db,'r','a',batch),'replayed')
@@ -772,6 +1086,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(hits(dir,'B'),0)
     const retry = open(dir)
     assert.equal(withdraw(retry,'r','a',batch,'two'),'CANCELLED')
+    recover(retry)
     seed(retry,'r2','a2',[['C','two','QUEUED',VIDEO,'B',1]])
     retry.close()
     child(dir,'A')
@@ -811,6 +1126,7 @@ if (process.argv[2] === '--fixture-child') {
     const reopened = open(dir)
     for (const name of ['commands','targets','guards'])
       assert.equal(reopened.prepare('SELECT count(*) AS n FROM '+name).get().n,0)
+    recover(reopened)
     assert.equal(register(reopened,'r','a',batch),'created')
     reopened.close()
   })
@@ -858,7 +1174,7 @@ if (process.argv[2] === '--fixture-child') {
       assert.throws(()=>register(db,'r','a',[targets[0],change]),/ID_CONFLICT/)
     assert.throws(()=>register(db,'r','a',[targets[0]]),/ID_CONFLICT/)
     assert.throws(()=>register(db,'r2','a',[['C','three']]),/UNBOUND_APPROVAL/)
-    assert.throws(()=>db.prepare('INSERT INTO commands VALUES(?,?,?,0)').run('other','a','x'),/UNIQUE/)
+    assert.throws(()=>db.prepare('INSERT INTO commands VALUES(?,?,?,?,0)').run('other','a','x','[]'),/UNIQUE/)
     db.close()
   })
 
@@ -881,7 +1197,9 @@ if (process.argv[2] === '--fixture-child') {
       insert.run('part-'+slot,'A','UPLOAD_PART',slot,1,1)
     assert.throws(()=>insert.run('again','A','UPLOAD_PART',2,1,2),/UNIQUE/)
     assert.throws(()=>insert.run('invalid','A','UPLOAD_PART',1,0,1),/CHECK/)
-    assert.equal(claim(db,'A',0),true)
+    // Structural test only. A direct-submit plan must not consume these uploads.
+    assert.equal(claim(db,'A',0),false)
+    insert.run('final','A','FINAL_SUBMIT',0,0,1)
     for (const [slot,part] of [[0,0],[0,null],[null,0],[1,0],[0,1],[0,-1]])
       assert.throws(()=>insert.run('other','A','FINAL_SUBMIT',slot,part,2),/UNIQUE|NOT NULL|CHECK/)
     assert.equal(db.prepare('SELECT count(*) AS n FROM actions').get().n,3)
@@ -967,8 +1285,9 @@ if (process.argv[2] === '--fixture-child') {
     assert.throws(()=>seed(db,'r2','a2',[['C','one','QUEUED',VIDEO,'A',3]]),/TRANSFER_BLOCKED/)
     assert.equal(observe(db,'A',proof('A','one')),false)
     assert.equal(db.prepare("SELECT disputed FROM targets WHERE id='A'").get().disputed,1)
-    db.prepare('INSERT INTO actions VALUES(?,?,?,?,?,?)').run('upload','B','UPLOAD',1,0,1)
     assert.ok(claim(db,'B',0))
+    db.prepare('INSERT INTO actions VALUES(?,?,?,?,?,?)').run('upload','B','UPLOAD',1,0,1)
+    assert.equal(dispatch(db,dir,'B',1,true),false)
     assert.ok(stop(db,'B',1))
     assert.throws(()=>seed(db,'r3','a3',[['D','two','QUEUED',VIDEO,'B',2]]),/TRANSFER_BLOCKED/)
     assert.equal(db.prepare('SELECT count(*) AS n FROM commands').get().n,1)
