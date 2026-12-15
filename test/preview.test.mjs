@@ -351,3 +351,164 @@ test('audit time is ignored only while the actual decision and evidence stay the
   assert.equal(changed.same, false)
   assert.equal(changed.next.targets[0].decision.state, 'ALLOW')
 })
+
+test('a missing evidence window does not make arbitrary audit times interchangeable', () => {
+  for (const source of ['rules', 'account', 'adapter']) {
+    for (const [at, old] of [
+      [150, 149],
+      [99, 100],
+    ]) {
+      const q = sample(),
+        t = q.targets[0]
+      q.asOf = at
+      const e = source === 'rules' ? t.profile.rules : t.capabilities[source]
+      e.verifiedAt = 100
+      e.expiresAt = 150
+      const previous = plan(q)
+      assert.equal(previous.targets[0].decision.window, null)
+      const replay = { ...q, asOf: old }
+      const actual = plan(replay)
+      assert.notEqual(actual.planDigest, previous.planDigest)
+      const edited = structuredClone(previous)
+      edited.asOf = old
+      for (const card of edited.targets) card.decision.asOf = old
+      assert.equal(comparePreview(edited, q).same, false, source)
+      const samePeriod = { ...q, asOf: at === 99 ? 98 : 151 }
+      assert.equal(comparePreview(previous, samePeriod).same, true)
+      assert.equal(comparePreview(previous, replay).same, false)
+      assert.deepEqual(comparePreview(previous, replay).next, actual)
+    }
+  }
+})
+test('one cover cannot present different byte counts, formats or encoded sizes across targets', () => {
+  const q = sample()
+  q.targets[1].fields.title = '北碚'
+  q.targets[1].cover = structuredClone(q.targets[0].cover)
+  const base = plan(q)
+  assert.ok(base.targets.every((t) => t.decision.state === 'ALLOW'))
+  for (const edit of [
+    (a) => (a.report.byteLength = ++a.byteLength),
+    (a) => (a.report.format = 'jpeg_pipe'),
+    (a) => a.report.streamInventory[0].width++,
+    (a) => a.report.streamInventory[0].height++,
+  ]) {
+    const changed = structuredClone(q)
+    edit(changed.targets[1].cover)
+    assert.throws(() => plan(changed), /CONFLICTING_COVER/)
+    changed.targets.reverse()
+    assert.throws(() => comparePreview(base, changed), /CONFLICTING_COVER/)
+  }
+  // Same bytes can have different evidence and independent platform limits.
+  q.targets[1].cover.report.toolchainDigest = '1'.repeat(64)
+  q.targets[1].profile.cover.maxHeight = 159
+  const updated = comparePreview(base, q)
+  assert.equal(updated.same, false)
+  assert.deepEqual(
+    updated.next.targets.map((c) => c.decision.state),
+    ['ALLOW', 'BLOCK']
+  )
+  assert.deepEqual(updated.next.targets[0], base.targets[0])
+  // A mismatched report is evidence about neither the other target nor its cover.
+  q.targets[1].cover.report.inputSha256 = '3'.repeat(64)
+  q.targets[1].cover.report.streamInventory[0].width++
+  assert.deepEqual(
+    plan(q).targets.map((c) => c.decision.state),
+    ['ALLOW', 'UNRESOLVED']
+  )
+})
+test('reject NUL in target identity even if every evidence source agrees', () => {
+  for (const key of ['stableAccountId', 'platform', 'entry']) {
+    const q = sample()
+    const { profile, capabilities } = q.targets[0]
+    const bad = 'a\0b'
+    if (key === 'stableAccountId') capabilities.stableAccountId = bad
+    else profile.selector[key] = bad
+    for (const source of [profile.rules, capabilities.adapter, capabilities.account]) source.scope[key] = bad
+    assert.throws(() => plan(q), /INVALID_TARGET/)
+  }
+  const q = sample()
+  q.targets[1] = structuredClone(q.targets[0])
+  q.targets[1].capabilities.stableAccountId = q.targets[1].capabilities.account.scope.stableAccountId =
+    'Demo-alpha'
+  assert.ok(plan(q).targets.every((t) => t.decision.state === 'ALLOW'))
+})
+test('a returned card can be read as typed, even for unsuccessful inspections', () => {
+  const q = sample()
+  const p = plan(q)
+  for (const [field, value] of [
+    ['tags', 'tag'],
+    ['tags', [null]],
+    ['description', {}],
+    ['title', []],
+    ['visibility', false],
+    ['declaration', 'yes'],
+  ]) {
+    const input = structuredClone(q)
+    input.targets[1].fields[field] = value
+    assert.throws(() => comparePreview(p, input), /INVALID_FIELDS/)
+  }
+  for (const role of ['video', 'cover'])
+    for (const edit of [
+      (r) => (r.streamInventory[0] = null),
+      (r) => (r.streamInventory[0].kind = {}),
+      (r) => (r.streamInventory[0].width = []),
+      (r) => (r.streamInventory[0].streamDuration = { numerator: [], denominator: {}, unit: 's' }),
+      (r) => (r.containerDuration = { numerator: '1', denominator: [], unit: 's' }),
+      (r) => (r.checkedStreams[0] = null),
+      (r) => (r.checkedStreams[0].range = { start: 0, end: 1, timeBase: '1/25' }),
+    ]) {
+      const input = structuredClone(q)
+      edit((role === 'video' ? input.video : input.targets[1].cover).report)
+      assert.throws(() => plan(input), role === 'video' ? /INVALID_VIDEO/ : /INVALID_COVER/)
+    }
+  assert.equal(p.video.inventory[0].displayWidth, null)
+  assert.equal(p.targets[0].cover.inventory[0].displayHeight, null)
+  assert.equal(p.targets[0].cover.reportDigest, digest(q.targets[0].cover.report))
+  assert.ok(!Object.hasOwn(q.targets[0].cover.report.streamInventory[0], 'displayHeight'))
+  const report = q.targets[0].cover.report
+  Object.assign(report, {
+    status: 'INVALID',
+    inventoryComplete: false,
+    streamInventory: [],
+    checkedStreams: [],
+    format: null,
+  })
+  assert.equal(plan(q).targets[0].decision.actions.COVER, 'BLOCK')
+})
+
+test('a disputed report cannot supply shared facts against a healthy cover', () => {
+  const q = sample()
+  q.targets[1].fields.title = '北碚'
+  q.targets[1].cover = structuredClone(q.targets[0].cover)
+  const p = plan(q)
+  for (const change of [
+    (r) => (r.inputSha256 = '3'.repeat(64)),
+    (r) => (r.configDigest = ''),
+    (r) => (r.inventoryComplete = false),
+    (r) => (r.checkedStreams = []),
+    (r) => (r.checkedStreams[0].range = null),
+    (r) => (r.checkedStreams[0].frames = 2),
+    (r) => (r.format = 'mov'),
+    (r) => (r.mode = 'PROBE'),
+    (r) => (r.status = 'INVALID'),
+  ]) {
+    const input = structuredClone(q)
+    const t = input.targets[1]
+    t.cover.report.streamInventory[0].width++
+    change(t.cover.report)
+    const expected = evaluate(
+      t.profile,
+      { video: input.video, cover: t.cover },
+      t.fields,
+      t.capabilities,
+      q.asOf
+    )
+    assert.notEqual(expected.state, 'ALLOW')
+    const { same, next } = comparePreview(p, input)
+    assert.equal(same, false)
+    assert.deepEqual(next.targets[0], p.targets[0])
+    assert.deepEqual(next.targets[1].decision, expected)
+    input.targets.reverse()
+    assert.equal(comparePreview(next, input).same, true)
+  }
+})

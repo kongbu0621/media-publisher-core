@@ -1,6 +1,8 @@
 import { digest, evaluate, exampleCapabilities, exampleProfiles } from '@kongbu0621/media-platform-specs'
 import type { Asset, Capabilities, Decision, Fields, Profile } from '@kongbu0621/media-platform-specs'
 
+import { type AssetReference, record, only, checkFields, reference } from './preview-data.js'
+
 export interface Target {
   profile: Profile
   capabilities: Capabilities
@@ -13,13 +15,6 @@ export interface PreviewInput {
   targets: readonly Target[]
   asOf: number
 }
-
-type AssetReference = Pick<Asset, 'sha256' | 'byteLength' | 'primary'> &
-  Pick<Asset['report'], 'format' | 'containerDuration'> & {
-    reportDigest: string
-    inventory: Asset['report']['streamInventory']
-    checked: Asset['report']['checkedStreams']
-  }
 
 // Inputs remain the caller's. The preview is frozen at every level.
 type Frozen<T> = T extends object ? { readonly [K in keyof T]: Frozen<T[K]> } : T
@@ -42,39 +37,9 @@ export type Preview = Frozen<{
   asOf: number
 }>
 
-const record = (x: unknown) => x !== null && typeof x === 'object' && !Array.isArray(x)
-const only = (x: object, keys: readonly string[]) =>
-  record(x) && Object.keys(x).every((k) => keys.includes(k))
-const valid = (s: string) => typeof s === 'string' && !!s.trim() && s === s.trim()
+const valid = (s: string) => typeof s === 'string' && !!s.trim() && s === s.trim() && !s.includes('\0')
 const instant = (n: number) => Number.isSafeInteger(n) && n >= 0
 
-// Check only what we need to construct the reference. Specs owns the
-// verdict on binding, stream coverage, media kind and platform limits.
-function reference(asset: Asset, role: 'VIDEO' | 'COVER'): AssetReference {
-  const report = asset?.report
-  if (
-    !only(asset, ['sha256', 'byteLength', 'primary', 'report']) ||
-    typeof asset.sha256 !== 'string' ||
-    !Number.isSafeInteger(asset.byteLength) ||
-    !Number.isSafeInteger(asset.primary) ||
-    !record(report) ||
-    (report.format !== null && typeof report.format !== 'string') ||
-    !Array.isArray(report.streamInventory) ||
-    !Array.isArray(report.checkedStreams) ||
-    (report.containerDuration !== null && !record(report.containerDuration))
-  )
-    throw TypeError('INVALID_' + role)
-  return {
-    sha256: asset.sha256,
-    byteLength: asset.byteLength,
-    primary: asset.primary,
-    format: report.format,
-    reportDigest: digest(report),
-    inventory: report.streamInventory,
-    checked: report.checkedStreams,
-    containerDuration: report.containerDuration,
-  }
-}
 function freeze<T>(value: T): Frozen<T> {
   if (value && typeof value === 'object') for (const item of Object.values(value)) freeze(item)
   return Object.freeze(value) as Frozen<T>
@@ -105,6 +70,7 @@ function cardFor(target: Target, video: Asset, asOf: number, ids: Set<string>): 
   )
     throw TypeError('UNSUPPORTED_PREVIEW_SCOPE')
 
+  checkFields(fields)
   // A missing cover is distinct from a supplied invalid cover. Use one
   // presence decision for the reference, the facts and the ordered steps.
   const facts = cover === undefined ? { video } : { video, cover }
@@ -125,8 +91,7 @@ function cardFor(target: Target, video: Asset, asOf: number, ids: Set<string>): 
   }
 }
 
-/** Pure preflight. No credentials, approval, transport or remote write method. */
-export function plan(input: PreviewInput): Preview {
+function snapshot(input: PreviewInput): PreviewInput {
   // Validate data descriptors before reading any values. Materialize the
   // JSON representation used for replay (including -0 as 0).
   digest(input)
@@ -137,12 +102,46 @@ export function plan(input: PreviewInput): Preview {
     !instant(input.asOf)
   )
     throw TypeError('INVALID_PLAN')
-  const { video, targets, asOf } = JSON.parse(JSON.stringify(input)) as PreviewInput
+  return JSON.parse(JSON.stringify(input)) as PreviewInput
+}
+
+// Compare only file facts supported by Specs, independent of platform limits
+// or capability verdicts. A disputed input cannot invalidate another card.
+function checkSharedCovers(cards: readonly PreviewCard[]) {
+  type Facts = { byteLength: number; format: string | null; width: number | null; height: number | null }
+  const seen = new Map<string, Facts>()
+  for (const { cover, decision } of cards) {
+    if (cover === null) continue
+    // Limit and rule findings do not dispute the media. Missing dimensions
+    // are handled one axis at a time, without inventing a measurement.
+    const disputed = decision.issues.some(
+      ({ path, code }) =>
+        (path === 'cover' || path.startsWith('cover.')) &&
+        !['LIMIT', 'DIMENSION_UNKNOWN', 'UNKNOWN_RULE'].includes(code)
+    )
+    if (disputed) continue
+    const { sha256, byteLength, format, inventory } = cover
+    const image = inventory[0]
+    if (!image) continue
+    const known = seen.get(sha256) ?? { byteLength, format, width: null, height: null }
+    if (known.byteLength !== byteLength || known.format !== format) throw TypeError('CONFLICTING_COVER')
+    for (const key of ['width', 'height'] as const) {
+      const value = image[key]
+      if (value === null || value <= 0) continue
+      if (known[key] !== null && known[key] !== value) throw TypeError('CONFLICTING_COVER')
+      known[key] = value
+    }
+    seen.set(sha256, known)
+  }
+}
+
+function project({ video, targets }: PreviewInput, asOf: number): Preview {
   const videoRef = reference(video, 'VIDEO')
   const ids = new Set<string>()
   const cards = targets
     .map((target) => cardFor(target, video, asOf, ids))
     .sort((a, b) => compare(a.platform, b.platform) || compare(a.stableAccountId, b.stableAccountId))
+  checkSharedCovers(cards)
   const content = {
     schema: 'PreviewPlan/v1',
     mode: 'LOCAL_ONLY',
@@ -161,25 +160,23 @@ export function plan(input: PreviewInput): Preview {
   return freeze({ ...content, planDigest, asOf })
 }
 
+/** Pure preflight. No credentials, approval, transport or remote write method. */
+export function plan(input: PreviewInput): Preview {
+  const data = snapshot(input)
+  return project(data, data.asOf)
+}
+
 export function comparePreview(previous: Preview, current: PreviewInput): { same: boolean; next: Preview } {
-  const next = plan(current)
-  // A stored digest alone says nothing about the card actually displayed.
-  // Compare every field with the fresh projection at the old audit instant.
+  const data = snapshot(current)
+  const next = project(data, data.asOf)
   const stored = digest(previous)
   const asOf = previous?.asOf
-  const same =
-    instant(asOf) &&
-    previous.planDigest === next.planDigest &&
-    next.targets.every(
-      ({ decision: { window } }) => !window || (asOf >= window.startsAt && asOf < window.expiresAt)
-    ) &&
-    stored ===
-      digest({
-        ...next,
-        asOf,
-        targets: next.targets.map(({ decision, ...card }) => ({ ...card, decision: { ...decision, asOf } })),
-      })
-  return { same, next }
+  if (!instant(asOf) || previous.planDigest !== next.planDigest) return { same: false, next }
+
+  // Re-evaluate the same inputs at the recorded instant. A null window
+  // can mean one or more sources were expired, revoked or not yet valid.
+  const replay = asOf === next.asOf ? next : project(data, asOf)
+  return { same: stored === digest(replay), next }
 }
 
 /** Fixtures expose only local capability facts. They never open a platform. */
