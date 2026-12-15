@@ -100,8 +100,11 @@ function checkedRow(s: Checked) {
   )
 }
 
-function timeView(time: Report['containerDuration']) {
-  return time === null ? null : pick(time, ['unit', 'source', 'numerator', 'denominator'])
+function timeView(time: Report['containerDuration'], expected: 'duration_ts' | 'format.duration') {
+  // Older reports can omit the source. Never label an explicit measurement
+  // from another clock as if it had been taken from this one.
+  if (time === null || (time.source !== undefined && time.source !== expected)) return null
+  return pick(time, ['unit', 'source', 'numerator', 'denominator'])
 }
 function streamView(row: Stream): Stream {
   return {
@@ -123,7 +126,7 @@ function streamView(row: Stream): Stream {
     // Older JSON projections may omit either axis.
     displayWidth: row.displayWidth ?? null,
     displayHeight: row.displayHeight ?? null,
-    streamDuration: timeView(row.streamDuration),
+    streamDuration: timeView(row.streamDuration, 'duration_ts'),
   }
 }
 function checkedView(row: Checked): Checked {
@@ -151,14 +154,22 @@ export function reference(asset: Asset, role: 'VIDEO' | 'COVER'): AssetReference
     !duration(report.containerDuration)
   )
     throw TypeError('INVALID_' + role)
+  const identity = { ...pick(asset, ['sha256', 'byteLength', 'primary']), reportDigest: digest(report) }
+  // The view labels measurements with the selected file's identity. Keep
+  // diagnostics for a partial inspection of that file, never for another file.
+  if (
+    report.schema !== 'Inspection/v1' ||
+    !/^[0-9a-f]{64}$/.test(asset.sha256) ||
+    asset.sha256 !== report.inputSha256 ||
+    asset.byteLength < 0 ||
+    asset.byteLength !== report.byteLength
+  )
+    return { ...identity, format: null, inventory: [], checked: [], containerDuration: null }
   return {
-    sha256: asset.sha256,
-    byteLength: asset.byteLength,
-    primary: asset.primary,
+    ...identity,
     format: report.format,
-    reportDigest: digest(report),
     inventory: report.streamInventory.map(streamView),
     checked: report.checkedStreams.map(checkedView),
-    containerDuration: timeView(report.containerDuration),
+    containerDuration: timeView(report.containerDuration, 'format.duration'),
   }
 }

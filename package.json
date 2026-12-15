@@ -3,7 +3,10 @@
   "version": "0.1.0-alpha.1",
   "type": "module",
   "files": [
-    "dist"
+    "dist/index.js",
+    "dist/index.d.ts",
+    "dist/preview-data.js",
+    "dist/preview-data.d.ts"
   ],
   "exports": {
     ".": {

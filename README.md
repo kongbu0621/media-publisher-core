@@ -8,7 +8,7 @@ P0a 实现可运行的双目标本地预演。`plan` 生成只读的 `PreviewPla
 
 ## 运行预演测试
 
-Node.js 24。预发布开发时将 [media-platform-specs](https://github.com/kongbu0621/media-platform-specs/tree/dce1f28380cbc3f0b454fc2d1ea1b8e5d23bee43) 放在相邻同名目录，先在规格库运行 `npm ci` 和 `npm run build`，再回本仓运行 `npm ci`、`npm test`、`npm pack`。使用分发包时同时安装两个 tgz，规格库为准确版本的 peer dependency。
+Node.js 24。预发布开发时将 [media-platform-specs](https://github.com/kongbu0621/media-platform-specs/tree/dce1f28380cbc3f0b454fc2d1ea1b8e5d23bee43) 放在相邻同名目录，先在规格库运行 `npm ci` 和 `npm run build`，再回本仓运行 `npm ci`、`npm test`、`npm pack`。使用分发包时同时安装两个 tgz，规格库为准确版本的 peer dependency。新增运行时模块时，将对应的 `.js` 和 `.d.ts` 加入 `package.json` 的 `files`，运行 `npm pack --dry-run` 核对文件清单。
 
 `simulatedTargets()` 给出两组虚构的规则、入口和能力。为各目标提供最后采用的 `fields` 与可选的独立 `cover`，传入同一份受检视频、目标数组和 UTC 毫秒时间 `asOf`。见[完整示例](test/preview.test.mjs)。同一平台与稳定主体不可重复。平台、入口和稳定账号标识不得包含 NUL 字符，也不能带首尾空白。可仅预览上传，或预览上传后立即提交。定时、独立重发和分步接续尚未接入。
 
@@ -16,9 +16,11 @@ Node.js 24。预发布开发时将 [media-platform-specs](https://github.com/kon
 
 - 预演只接收 `video`、`targets`、`asOf`。每个目标只接收 `profile`、`capabilities`、`fields` 和可选的 `cover`。素材引用只接收 `sha256`、`byteLength`、`primary`、`report`。传入未知字段或把 `cover` 放到预演根节点会报错。所有输入须是可回读的 JSON 数据。
 - 无封面时省略 `cover` 字段。显式传入 `null`、`false`、`0`、空字符串或缺少流清单、检查记录数组的封面时，`plan` 和 `comparePreview` 抛出 `TypeError("INVALID_COVER")`。能构建引用的封面保留在预演中，由规格库判定字节绑定、检测覆盖度和目标能力。
+- 预演仅把对应文件的测量值显示在该文件名下。报告版本不是 `Inspection/v1`、文件标识无效、SHA-256 或字节数对不上时，保留所选素材的引用、报告摘要及规格判定，格式与容器时长为 `null`，流清单和检测记录为空。属于当前文件的未完成检测仍可展示已有记录。
 - 多个目标可复用同一封面，平台限额仍分别判断。同一 SHA-256 对应的可用报告若在文件长度、图片格式或已知编码宽高上互相矛盾，整次预演抛出 `CONFLICTING_COVER`。请重新核对该文件。身份不匹配、解码不完整等存在争议的报告只保留在对应目标，不作为其他目标的事实依据。
 - 非字符串文案、非字符串数组标签等无法生成类型正确的卡片，抛出 `INVALID_FIELDS`。流记录结构错误时按角色抛出 `INVALID_VIDEO` 或 `INVALID_COVER`。旧报告缺少的显示宽高在卡片上显示为 `null`，原报告及摘要保持不变。
 - 已知的编码宽高和显示宽高须为正整数。未知值用 `null` 表示。时长分子为 1 至 64 位非负十进制整数字符串，分母为 1 至 64 位正十进制整数字符串且无前导零。平台未设限时也拒绝零分母、负尺寸等无效数据。
+- 流时长的来源为 `duration_ts`，容器时长的来源为 `format.duration`。若两者错用，只有来源不符的值显示为 `null`，不拿另一项补算。旧报告可省略来源。时长是否影响目标判定，仍由规格库根据该目标采用的时长规则决定。
 - 卡片只展示约定的文案和检测字段，包括检测器提供的可选编解码器、语言、默认流标记和起始时间戳。自定义调试字段不进入卡片。规格判断与摘要计算仍以原始输入为准，因此即使只改变未显示的报告扩展字段，也需要重新核对预演。
 - `steps` 表示本次预演请求的步骤。即使 `UPLOAD` 通过，`COVER` 仍可能受阻。应展示各自的原因以及整个目标的 `decision.state`。
 - `plan` 返回深度只读的快照。`comparePreview(previous, current)` 重新生成 `next`，核对旧快照的内容与摘要。摘要一致但记录时间不同时，使用相同输入在旧时刻重新判定，即使证据有效期交集为空也要核对。目标输入顺序、同一证据有效期内单独变化的记录时间不影响 `same`。旧卡片内容被改动、规则从有效变为过期或换了素材时返回 `same: false`。当前输入无法构建预演时抛出异常，不能沿用旧结果。

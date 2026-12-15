@@ -649,3 +649,117 @@ test('an unknown first measurement cannot mask later conflicts in a shared cover
   )
   assert.deepEqual(next.targets[3], original.targets[3])
 })
+
+test('an unrelated report cannot contribute measurements under the selected file identity', () => {
+  const q = sample()
+  q.targets[1].fields.title = '北碚'
+  q.targets[1].cover = structuredClone(q.targets[0].cover)
+  const time = { numerator: '3', denominator: '1', unit: 's', source: 'format.duration' }
+  for (const a of [q.video, q.targets[0].cover]) a.report.containerDuration = time
+  const original = plan(q)
+
+  for (const role of ['video', 'cover']) {
+    for (const mismatch of [
+      (a) => (a.report.schema = 'Other/v1'),
+      (a) => (a.report.inputSha256 = 'e'.repeat(64)),
+      (a) => (a.report.inputSha256 = null),
+      (a) => a.report.byteLength++,
+      (a) => (a.report.byteLength = null),
+      (a) => (a.sha256 = a.report.inputSha256 = ''),
+      (a) => (a.byteLength = a.report.byteLength = -1),
+    ]) {
+      const input = structuredClone(q)
+      const t = input.targets[0]
+      const a = role === 'cover' ? t.cover : input.video
+      mismatch(a)
+      const { same, next } = comparePreview(original, input)
+      const card = next.targets[0]
+      const ref = role === 'cover' ? card.cover : next.video
+      assert.equal(same, false)
+      assert.deepEqual(ref, {
+        sha256: a.sha256,
+        byteLength: a.byteLength,
+        primary: a.primary,
+        reportDigest: digest(a.report),
+        format: null,
+        inventory: [],
+        checked: [],
+        containerDuration: null,
+      })
+      assert.deepEqual(
+        card.decision,
+        evaluate(t.profile, { video: input.video, cover: t.cover }, t.fields, t.capabilities, input.asOf)
+      )
+      assert.ok(card.decision.issues.some((i) => i.path === role && i.code === 'ASSET_MISMATCH'))
+      if (role === 'cover') {
+        assert.deepEqual(next.targets[1], original.targets[1])
+        assert.deepEqual(next.video, original.video)
+        assert.ok(card.steps.includes('UPLOAD_COVER'))
+      } else {
+        assert.ok(next.targets.every((c) => c.decision.actions.UPLOAD === 'UNRESOLVED'))
+        assert.deepEqual(card.cover, original.targets[0].cover)
+      }
+      assert.equal(comparePreview(next, input).same, true)
+      // The suppressed measurements are still part of the report digest.
+      a.report.streamInventory[0].width++
+      assert.equal(comparePreview(next, input).same, false)
+    }
+  }
+  // Incomplete inspection of the right file still supplies useful diagnostics.
+  q.targets[0].cover.report.status = 'INCOMPLETE'
+  assert.deepEqual(plan(q).targets[0].cover.inventory, original.targets[0].cover.inventory)
+})
+
+test('a duration with an explicit source from the other clock is not displayed or substituted', () => {
+  const q = sample()
+  const stream = { numerator: '2000', denominator: '1', unit: 'ms', source: 'duration_ts' }
+  const container = { numerator: '3', denominator: '1', unit: 's', source: 'format.duration' }
+  const t = q.targets[0]
+  for (const r of [q.video.report, t.cover.report]) {
+    r.containerDuration = container
+    r.streamInventory[0].streamDuration = stream
+  }
+  const original = plan(q)
+  for (const swapStream of [true, false])
+    for (const swapContainer of [true, false]) {
+      const input = structuredClone(q)
+      const target = input.targets[0]
+      for (const r of [input.video.report, target.cover.report]) {
+        if (swapStream) r.streamInventory[0].streamDuration = container
+        if (swapContainer) r.containerDuration = stream
+      }
+      const { same, next } = comparePreview(original, input)
+      assert.equal(same, !swapStream && !swapContainer)
+      assert.equal(next.targets[0].decision.state, 'ALLOW')
+      for (const ref of [next.video, next.targets[0].cover]) {
+        assert.deepEqual(ref.containerDuration, swapContainer ? null : container)
+        assert.deepEqual(ref.inventory[0].streamDuration, swapStream ? null : stream)
+      }
+      for (const durationBasis of ['PRIMARY_VIDEO', 'CONTAINER']) {
+        target.profile.duration = {
+          numerator: '5',
+          denominator: '1',
+          unit: 's',
+          durationBasis,
+          inclusive: true,
+        }
+        const card = plan(input).targets[0]
+        const unknown = durationBasis === 'PRIMARY_VIDEO' ? swapStream : swapContainer
+        assert.equal(
+          card.decision.issues.some((i) => i.code === 'DURATION_UNKNOWN'),
+          unknown
+        )
+        assert.deepEqual(
+          card.decision,
+          evaluate(
+            target.profile,
+            { video: input.video, cover: target.cover },
+            target.fields,
+            target.capabilities,
+            input.asOf
+          )
+        )
+        assert.equal(card.cover.reportDigest, digest(target.cover.report))
+      }
+    }
+})
