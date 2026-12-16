@@ -1,19 +1,23 @@
-import { isPromise } from 'node:util/types'
 import { createHash } from 'node:crypto'
 import { ResourceScope } from '@kongbu0621/async-resource-scope'
 import { digest, evaluate } from '@kongbu0621/media-platform-specs'
-import { content, currentMedia, freeze, requireThat, syncResult } from './contract.js'
+import { content, currentMedia, freeze, Refusal, requireThat, settlement as nativeSettlement, syncResult } from './contract.js'
 import type { Action, Command, FileRef, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
 import type { Claim, Original } from './ledger.js'
 
-// Await can call an overridden then on a Promise subclass. A borrower
-// remains live until the native promise actually settles.
-export function settlement<T>(value: T): T | Promise<Awaited<T>> {
-  if (!isPromise(value) || (Object.getPrototypeOf(value) === Promise.prototype &&
-    !Object.hasOwn(value, 'constructor'))) return value
-  return new Promise<Awaited<T>>((resolve, reject) => {
-    Promise.prototype.then.call(value, resolve, reject)
-  })
+// Nested ports see the same borrower's signal, including when an async
+// adapter would hide the identity of a promise returned by its callback.
+const owners = new WeakMap<AbortSignal, Promise<void>>()
+
+export function settlement<T>(value: T, signal: AbortSignal) {
+  const closing = owners.get(signal)
+  if (closing && value === closing) {
+    // This borrower cannot wait for shutdown, even if the port was its
+    // only observer. Other callers still receive the original rejection.
+    void Promise.prototype.then.call(closing, undefined, () => undefined)
+    throw new Refusal('REENTRANT_CLOSE')
+  }
+  return nativeSettlement(value)
 }
 
 export interface Reader {
@@ -88,10 +92,18 @@ export class Lifetime {
   readonly finished = Promise.withResolvers<void>()
   operationId: string | null = null
   claim?: Claim
-  constructor(readonly startedStopped: boolean) {
+  startedStopped = false
+  constructor(controllerClose: Promise<void>) {
     this.scope.defer('interrupt', () => this.interrupt.abort(), 0)
+    owners.set(this.signal, controllerClose)
   }
   get signal() { return this.interrupt.signal }
+  // Indirect waits hidden inside external promises remain the port's responsibility.
+  settlement<T>(value: T) { return settlement(value, this.signal) }
+  finish() {
+    owners.delete(this.signal)
+    this.finished.resolve()
+  }
   async material(media: Media, t: PlannedTarget, a: Action) {
     const bytes: Uint8Array[] = []
     // Snapshot once, before intent. Only these verified bytes can be passed on.
@@ -99,9 +111,9 @@ export class Lifetime {
       if (t.input.mode === 'STAGED' && a.slot !== file.slot) continue
       this.signal.throwIfAborted()
       const reader = await this.scope.acquire('file-' + file.slot,
-        () => media.open(file, this.signal), r => r.close(), 200)
+        () => this.settlement(media.open(file, this.signal)), r => this.settlement(r.close()), 200)
       this.signal.throwIfAborted()
-      const raw = await settlement(reader.read())
+      const raw = await this.settlement(reader.read())
       this.signal.throwIfAborted()
       requireThat(raw instanceof Uint8Array, 'INVALID_MEDIA')
       requireThat(raw.byteLength === file.byteLength, 'MEDIA_CHANGED')

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { freeze, key, syncResult } from './contract.js'
 import type { PlannedTarget } from './contract.js'
@@ -25,8 +26,18 @@ CREATE TABLE events(event TEXT PRIMARY KEY, data TEXT NOT NULL, seal TEXT NOT NU
  pending INTEGER NOT NULL CHECK(pending IN (0,1))) STRICT`
 // Keep both orderings proportional to pending receipts, even when most
 // events are already acknowledged. Existing v2 stores gain indexes only.
-const pendingIndexes = `CREATE INDEX IF NOT EXISTS receiver_pending ON events(pending,event) WHERE pending=1;
-CREATE INDEX IF NOT EXISTS receiver_pending_rows ON events(pending) WHERE pending=1`
+const pendingIndexes = [
+  'receiver_pending ON events(pending,event) WHERE pending=1',
+  'receiver_pending_rows ON events(pending) WHERE pending=1'
+]
+function missingIndex(db: DatabaseSync) {
+  // SQLite drops IF NOT EXISTS from the stored CREATE statement. Match
+  // the complete generated definition, including the partial predicate.
+  const installed = new Set(all<{ sql: string }>(db, `SELECT sql FROM sqlite_schema
+    WHERE type='index' AND tbl_name='events' AND name IN ('receiver_pending','receiver_pending_rows')`)
+    .map(row => row.sql))
+  return pendingIndexes.find(definition => !installed.has('CREATE INDEX ' + definition))
+}
 type EventRow = { event: string; data: string; seal: string; pending: number }
 function decode(row: EventRow) {
   const e = receipt(JSON.parse(row.data))
@@ -43,9 +54,11 @@ export class SimulatedPlatform implements Adapter, Sender {
     this.#options = options
     this.#store = new SimulationStore(directory(path), 'receiver', schema, options.initialize === true)
     try {
-      if (one<{ n: number }>(this.#db, `SELECT count(*) n FROM sqlite_schema
-        WHERE type='index' AND tbl_name='events' AND name IN ('receiver_pending','receiver_pending_rows')`)?.n !== 2)
-        transaction(this.#db, () => this.#db.exec(pendingIndexes))
+      if (missingIndex(this.#db)) transaction(this.#db, () => {
+        for (const definition of pendingIndexes) this.#db.exec('CREATE INDEX IF NOT EXISTS ' + definition)
+        const missing = missingIndex(this.#db)
+        check(!missing, 'INVALID_RECEIVER_INDEX ' + missing)
+      })
       bindReceiver(this, this.#store)
     } catch (error) {
       this.#store.close()
@@ -79,7 +92,7 @@ export class SimulatedPlatform implements Adapter, Sender {
   async handoff(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
     signal.throwIfAborted()
     this.#store.write(() => this.#hit(d, null))
-    await settlement(this.#options.accepted?.(d, bytes, signal))
+    await settlement(this.#options.accepted?.(d, bytes, signal), signal)
   }
   async perform(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
     signal.throwIfAborted()
@@ -103,7 +116,7 @@ export class SimulatedPlatform implements Adapter, Sender {
       this.#hit(d, e.eventId)
       this.#record(e, !lost)
     }, 'pending')
-    await settlement(this.#options.accepted?.(d, bytes, signal))
+    await settlement(this.#options.accepted?.(d, bytes, signal), signal)
     if (lost) throw Error('RESPONSE_LOST')
   }
   async lookup(d: Delivery, signal: AbortSignal) {

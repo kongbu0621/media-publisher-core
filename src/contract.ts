@@ -1,3 +1,4 @@
+import { isPromise } from 'node:util/types'
 import { digest } from '@kongbu0621/media-platform-specs'
 import type { Asset, Decision } from '@kongbu0621/media-platform-specs'
 import { isEvidenceEnvelope, validateEvidence, evidenceContract } from '@kongbu0621/media-quality-core/evidence'
@@ -71,20 +72,39 @@ export interface Approval {
 }
 export interface Command { requestId: string; plan: Plan; approval: Approval; payloadDigest: string }
 
+// Await may call a shadowed then on a Promise subclass or foreign promise.
+// Observe its real completion for both borrowers and mistaken async replies.
+export function settlement<T>(value: T): T | Promise<Awaited<T>> {
+  if (!isPromise(value) || (Object.getPrototypeOf(value) === Promise.prototype &&
+    !Object.hasOwn(value, 'constructor'))) return value
+  return new Promise<Awaited<T>>((resolve, reject) => {
+    Promise.prototype.then.call(value, resolve, reject)
+  })
+}
+
 // TypeScript allows async functions in void callback positions. A
 // pending result cannot be used to complete a synchronous local decision.
 export function syncResult<T>(value: T, code = 'ASYNC_PORT'): T {
-  if (typeof (value as { then?: unknown } | null)?.then === 'function') {
-    const pending = Promise.resolve(value)
-    // Keep the original completion available to the caller, including
-    // any eventual rejection, without an unhandled process rejection.
-    void pending.catch(() => undefined)
-    throw new Error(code, { cause: pending })
+  let pending: Promise<unknown>
+  if (isPromise(value)) pending = settlement(value)
+  else {
+    const then = (value as { then?: unknown } | null)?.then
+    if (typeof then !== 'function') return value
+    // A foreign thenable can expose its method through a one-shot getter.
+    pending = Promise.resolve({ then: (ok: unknown, fail: unknown) => Reflect.apply(then, value, [ok, fail]) })
   }
-  return value
+  // Even an ordinary native promise can have shadowed then/catch methods.
+  void Promise.prototype.then.call(pending, undefined, () => undefined)
+  throw new Error(code, { cause: pending })
 }
 
 export class Refusal extends Error { }
+
+// Only definite, pre-mutation grant refusals preserve the current term.
+// Errors after a stop was accepted, including acknowledgements, never do.
+export function grantRefused(error: unknown): error is Refusal {
+  return error instanceof Refusal && ['NO_APPROVAL', 'ID_CONFLICT', 'WRONG_SUBJECT'].includes(error.message)
+}
 export function requireThat(ok: unknown, reason: string): asserts ok {
   if (!ok) throw new Refusal(reason)
 }

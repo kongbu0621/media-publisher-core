@@ -4,14 +4,14 @@ import { nextAction } from './state.js'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { CleanupReport } from '@kongbu0621/async-resource-scope'
-import { command, recordedCommand, copy, exact, freeze, id, integer, key, requireThat, syncResult } from './contract.js'
+import { command, recordedCommand, copy, exact, freeze, grantRefused, id, integer, key, requireThat, syncResult } from './contract.js'
 import type { Approval, Command, Plan, PlannedTarget, TargetKey } from './contract.js'
 import {
   batch, canAttest, checkGuard, claim, expect, forget, issued, Ledger, original, permit,
   register, save, settle, stop, stored, verifyClaim, view
 } from './ledger.js'
 import type { Claim, ManualReport, Original, TargetState, TargetView } from './ledger.js'
-import { settlement, requireCurrentMedia, delivery, Lifetime, objectsValid } from './execution.js'
+import { requireCurrentMedia, delivery, Lifetime, objectsValid } from './execution.js'
 import type { Adapter, Media } from './execution.js'
 import { observeBatch, receipt } from './events.js'
 import type { Checkpoint, Host, Withdrawal } from './ports.js'
@@ -181,12 +181,15 @@ export class Publisher {
     this.#load(targetId, 'STOP')
     return freeze(this.#commitStop('cancel', db => ({ t: original(db, targetId).state, expected }))!)
   }
-  #stopReply(result: void) {
-    try { syncResult(result) }
+  #stopReply(invoke: () => void, stage: 'request' | 'ack') {
+    // Both a synchronous failure and a deferred reply can leave a stop
+    // pending. Do not admit new work under an uncertain execution term.
+    this.#deciding = true
+    try { syncResult(invoke()) }
     catch (error) {
-      this.#store.term = undefined
+      if (stage === 'ack' || !grantRefused(error)) this.#store.term = undefined
       throw error
-    }
+    } finally { this.#deciding = false }
   }
   withdraw(requestId: string, plan: Plan, approval: Approval, subject: TargetKey) {
     this.#open()
@@ -194,7 +197,7 @@ export class Publisher {
     const c = recordedCommand(requestId, plan, approval)
     const chosen = freeze({ platform: subject.platform, stableAccountId: subject.stableAccountId })
     requireThat(c.plan.targets.some(t => key(t) === key(chosen)), 'WRONG_SUBJECT')
-    this.#stopReply(this.#host.withdraw(c, chosen))
+    this.#stopReply(() => this.#host.withdraw(c, chosen), 'request')
     this.#stopWithdrawal({ command: c, subject: chosen })
   }
   #stopWithdrawal(w: Withdrawal) {
@@ -209,7 +212,7 @@ export class Publisher {
       check(key(t) === key(w.subject))
       return { t, expected: t.version }
     })
-    this.#stopReply(this.#host.confirmStop(w))
+    this.#stopReply(() => this.#host.confirmStop(w), 'ack')
   }
   reportManual(targetId: string, report: ManualReport) {
     this.#open()
@@ -240,19 +243,20 @@ export class Publisher {
     this.#open()
     const term = this.#store.ready()
     requireThat(!this.#active.has(targetId), 'ALREADY_ACTIVE')
+    // Promise initialization can synchronously stop, claim or close. Allocate
+    // before taking the one snapshot used for admission and stop replay.
+    const life = new Lifetime(this.#closed.promise)
+    const errors: unknown[] = []
+    const done = Promise.withResolvers<void>()
+    this.#open()
+    this.#store.ready(term)
+    requireThat(!this.#active.has(targetId), 'ALREADY_ACTIVE')
     const o = this.#load(targetId)
     expect(o.state, expected)
     requireThat(nextAction(o) === mode, 'NOT_RUNNABLE')
     if (mode !== 'VERIFY_ONLY') requireCurrentMedia(o.command, [o.target])
     if (mode !== 'VERIFY_ONLY') checkGuard(this.#store.db, o)
-    const life = new Lifetime(o.state.stopped)
-    const errors: unknown[] = []
-    const done = Promise.withResolvers<void>()
-    // Promise initialization hooks can close or reserve this target while
-    // constructing a lifetime. Publish it only if still current.
-    this.#open()
-    this.#store.ready(term)
-    requireThat(!this.#active.has(targetId), 'ALREADY_ACTIVE')
+    life.startedStopped = o.state.stopped
     this.#active.set(targetId, life)
     try {
       this.#calling.run(life, () => {
@@ -282,7 +286,7 @@ export class Publisher {
       throw errors[0]
     } finally {
       this.#active.delete(targetId)
-      life.finished.resolve()
+      life.finish()
     }
   }
 
@@ -300,6 +304,9 @@ export class Publisher {
     }
     try {
       if (lookup) {
+        // Resolving a method can itself run a local accessor. Resolve it
+        // before the final checks, then call exactly that method.
+        const lookupOperation = this.#adapter.lookup
         const d = this.#decide(term, 'LOOKUP', c, [target], (db, now) => {
           const record = current(db, now)
           expect(record.state, version)
@@ -308,7 +315,7 @@ export class Publisher {
           life.operationId = op.operationId
           return delivery(record, op.operationId)
         })
-        pending = this.#adapter.lookup(d, life.signal)
+        pending = Reflect.apply(lookupOperation, this.#adapter, [d, life.signal])
       } else {
         const bytes = await life.material(this.#media, target, target.steps[t.operations.length]!)
         life.signal.throwIfAborted()
@@ -316,23 +323,23 @@ export class Publisher {
           (db, now) => claim(db, current(db, now), version, term, manual),
           { committed: v => { life.claim = v; life.operationId = v.op } })
         if (!manual) {
-          await settlement(this.#checkpoint?.('INTENT', targetId))
+          await life.settlement(this.#checkpoint?.('INTENT', targetId))
           life.signal.throwIfAborted()
           this.#decide(term, 'PERMIT', c, [target], (db, now) => permit(db, current(db, now), token))
         }
-        await settlement(this.#checkpoint?.(manual ? 'HANDOFF' : 'PERMITTED', targetId))
+        await life.settlement(this.#checkpoint?.(manual ? 'HANDOFF' : 'PERMITTED', targetId))
         life.signal.throwIfAborted()
+        const deliver = manual ? this.#adapter.handoff : this.#adapter.perform
         const d = this.#decide(term, manual ? 'DISPLAY' : 'DELIVER', c, [target], (db, now) => {
           const record = current(db, now)
           verifyClaim(db, record, token, manual, !manual)
           return delivery(record, token.op)
         }, { objects: t.objects })
-        pending = manual ? this.#adapter.handoff(d, bytes, life.signal) :
-          this.#adapter.perform(d, bytes, life.signal)
+        pending = Reflect.apply(deliver, this.#adapter, [d, bytes, life.signal])
       }
     } catch (error) { errors.push(error) }
     if (pending) {
-      try { await settlement(pending) } catch (error) { errors.push(error) }
+      try { await life.settlement(pending) } catch (error) { errors.push(error) }
     }
     const owner = life.claim
     // A lookup can durably stage a receipt and then throw before it

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { StatementSync } from 'node:sqlite'
+import { DatabaseSync, StatementSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { digest } from '@kongbu0621/media-platform-specs'
 import { Publisher } from '../dist/engine.js'
 import { asset, input } from '../examples/local.mjs'
 import { event, follow, rig } from './support.mjs'
@@ -13,6 +14,70 @@ async function unknown(p, t) {
 function poll(t, revision, workId = null) {
   return event(t, { status: 'UNKNOWN', visibility: null, workId, revision })
 }
+
+test('T08 T24 one command per pass for multiple targets of one request', async t => {
+  const { p, register, adapter, db } = rig(t, { platform: lost })
+  const n = Number(process.env.RECEIPT_TARGETS ?? 8)
+  assert.ok(Number.isSafeInteger(n) && n >= 2)
+  const data = input()
+  data.targets = Array.from({ length: n }, (_, i) => {
+    const target = structuredClone(data.targets[0])
+    delete target.cover
+    const c = target.capabilities
+    c.stableAccountId = c.account.scope.stableAccountId = 'a-' + i
+    return target
+  })
+  const targets = register(data)
+  await Promise.all(targets.map(target => unknown(p, target)))
+  const events = p.get('demo').targets.map(target => event(target))
+  adapter.emitBatch(events.toReversed())
+  const bytes = Buffer.byteLength(db('SELECT data FROM commands')[0].data)
+  const get = StatementSync.prototype.get
+  const reads = []
+  const monitor = t.mock.method(StatementSync.prototype, 'get', function (...args) {
+    const row = get.apply(this, args)
+    if (this.sourceSQL.includes('FROM commands WHERE request=?')) reads.push(Buffer.byteLength(row.data))
+    return row
+  })
+  try { assert.doesNotThrow(() => p.sync()) } finally { monitor.mock.restore() }
+  t.diagnostic('targets=' + n + ' commands=' + reads.length + ' bytes=' + reads.reduce((a, b) => a + b, 0))
+  assert.deepEqual(reads, [bytes, bytes])
+  const saved = p.get('demo')
+  assert.equal(saved.verified, n)
+  assert.deepEqual(saved.targets.map(t => t.observations), events.map(e => [e]))
+  assert.equal(adapter.hits().length, n)
+})
+
+test('T08 T64 independent readback rejects a changed command even with a valid seal', async t => {
+  const { p, register, adapter, db, host } = rig(t, { platform: lost })
+  const targets = await Promise.all(register().map(target => unknown(p, target)))
+  const events = targets.map(target => event(target))
+  adapter.emitBatch(events)
+  const before = p.get('demo')
+  const changed = JSON.parse(db('SELECT data FROM commands')[0].data)
+  changed.batchId = 'changed-batch'
+  // Inject a second, internally coherent record in the execution transaction
+  // after both observations. Ordinary writes cannot replace a command.
+  const prepare = DatabaseSync.prototype.prepare
+  let injected = false
+  const monitor = t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    if (!injected && sql.includes('FROM targets WHERE id=?') &&
+      prepare.call(this, 'SELECT count(*) n FROM observations').get().n === events.length) {
+      injected = true
+      prepare.call(this, 'UPDATE commands SET data=?,batch=?,seal=? WHERE request=?')
+        .run(JSON.stringify(changed), changed.batchId, digest(changed), 'demo')
+    }
+    return prepare.call(this, sql)
+  })
+  try { assert.throws(() => p.sync(), /COMMAND_MISMATCH/) } finally { monitor.mock.restore() }
+  assert.equal(injected, true)
+  assert.deepEqual(host.inbox(), events)
+  assert.deepEqual(p.get('demo'), before)
+  p.recover()
+  assert.equal(p.get('demo').verified, 2)
+  assert.deepEqual(host.inbox(), [])
+  assert.equal(adapter.hits().length, 2)
+})
 
 test('T08 T24 one verified history pass per batch, including repeated work claims', async t => {
   const { p, register, adapter, db } = rig(t, { platform: lost })
@@ -66,6 +131,34 @@ test('T24 T69 repeated claims in one batch dispute every owner but isolate anoth
   assert.equal(db('SELECT * FROM observations').length, 6)
   assert.equal(db('SELECT * FROM observation_bindings').length, 6)
   assert.equal(adapter.hits().length, 3)
+})
+
+test('T24 T69 one historical work and two new owners across requests retain all four histories', async t => {
+  const { p, register, db, adapter, host } = rig(t, { platform: lost })
+  const [first, sibling] = register()
+  const [second] = register({ ...input(), video: asset('d') }, 'second')
+  const [third] = register({ ...input(), video: asset('b'), targets: [input().targets[0]] }, 'third')
+  const [a, b, c, other] = await Promise.all([first, second, third, sibling].map(t => unknown(p, t)))
+  const workId = 'work'
+  const proof = event(a, { workId })
+  adapter.emit(proof)
+  p.sync()
+  assert.equal(p.get('demo').verified, 1)
+  const events = [poll(b, 2, workId), event(other, { workId }), event(c, { workId }),
+    event(b, { workId, revision: 3 }), event(a, { workId, revision: 4 })]
+  adapter.emitBatch(events)
+  assert.doesNotThrow(() => p.sync())
+  p.recover()
+  for (const owner of [a, b, c, other]) {
+    const actual = p.target(owner.targetId)
+    assert.equal(actual.disputed, owner !== other)
+    assert.equal(actual.verified, owner === other)
+    assert.deepEqual(actual.observations, [proof, ...events].filter(e => e.targetId === owner.targetId))
+  }
+  assert.equal(db('SELECT * FROM proofs').length, 2)
+  assert.equal(db("SELECT * FROM decisions WHERE kind='DISPUTE'").length, 3)
+  assert.deepEqual(host.inbox(), [])
+  assert.equal(adapter.hits().length, 4)
 })
 
 test('T08 T60 duplicate envelopes in one snapshot have exactly one acknowledgment', async t => {

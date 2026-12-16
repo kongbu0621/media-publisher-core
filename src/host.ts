@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
-import { command, freeze, id, integer, key, requireThat, syncResult, verifyCommand } from './contract.js'
+import { command, freeze, grantRefused, hash, id, integer, key, Refusal, requireThat, syncResult, verifyCommand } from './contract.js'
 import type { Approval, Command, Plan, TargetKey } from './contract.js'
 import { checkWindow } from './execution.js'
 import { receipt, uniqueReceipts, type Receipt } from './events.js'
@@ -169,31 +169,74 @@ export class SimulatedHost implements Host {
       requireThat(saved.epoch === epoch && saved.c.payloadDigest === c.payloadDigest, 'ID_CONFLICT')
     })
   }
-  #revoke(c: Command, subject: TargetKey, withdraw: boolean) {
-    const k = key(subject)
-    requireThat(c.plan.targets.some(t => key(t) === k), 'WRONG_SUBJECT')
-    const identity = digest([c.payloadDigest, k, withdraw])
-    const verify = () => {
-      const saved = grant(this.#db, c.requestId).c
-      requireThat(saved.payloadDigest === c.payloadDigest, 'ID_CONFLICT')
-    }
-    verify()
-    // Make the pause visible to other workers before contending for
-    // the host writer. A failed handover also keeps a local fallback.
+  #pause(identity: string) {
+    // A failed handover also keeps a local fallback.
     this.#blocked.add(identity)
+    this.#source.write(() => {
+      scopedChange(this.#source.db, 'INSERT OR IGNORE INTO pauses VALUES(?)', identity)
+      check(one(this.#source.db, 'SELECT 1 FROM pauses WHERE identity=?', identity), 'PAUSE_NOT_SAVED')
+    }, 'pauses')
+    this.#blocked.delete(identity)
+  }
+  #clearPauses(ids: string[]) {
+    const where = ' WHERE identity IN (' + ids.map(() => '?').join(',') + ')'
+    this.#source.write(() => {
+      scopedChange(this.#source.db, 'DELETE FROM pauses' + where, ...ids)
+      check(!one(this.#source.db, 'SELECT 1 FROM pauses' + where, ...ids), 'PAUSE_NOT_CLEARED')
+    }, 'pauses')
+    for (const identity of ids) this.#blocked.delete(identity)
+  }
+  #clearInvalidPause(identity: string, reason: string, lookup: () => Command) {
+    if (!this.#blocked.has(identity) && !one(this.#source.db, 'SELECT 1 FROM pauses WHERE identity=?', identity)) return
+    // An approval and a matching new pause may have arrived since the
+    // failed read. Disprove the request again under the grant writer.
+    this.#host.write(() => {
+      try { lookup() }
+      catch (error) {
+        if (!(error instanceof Refusal) || error.message !== reason) throw error
+        return this.#clearPauses([identity])
+      }
+      throw Error('GRANT_CHANGED')
+    })
+  }
+  #revoke(request: string, subject: TargetKey, withdrawal?: Command) {
+    id(request)
+    const k = key(subject)
+    if (withdrawal) {
+      hash(withdrawal.payloadDigest)
+      requireThat(withdrawal.plan.targets.some(t => key(t) === k), 'WRONG_SUBJECT')
+    }
+    // A read fault can precede discovery of the grant's payload. Keep that
+    // uncertainty separate from confirmed, payload-bound pause identities.
+    const unread = (payload: string | null) => digest(['grant-read/v1', request, k, payload])
+    const provisional = unread(withdrawal?.payloadDigest ?? null)
+    const lookup = () => {
+      const saved = grant(this.#db, request).c
+      requireThat(!withdrawal || withdrawal.payloadDigest === saved.payloadDigest, 'ID_CONFLICT')
+      requireThat(saved.plan.targets.some(t => key(t) === k), 'WRONG_SUBJECT')
+      return saved
+    }
+    let c: Command
+    try { c = lookup() }
+    catch (error) {
+      try {
+        if (grantRefused(error))
+          this.#clearInvalidPause(provisional, error.message, lookup)
+        else this.#pause(provisional)
+      } catch (pause) { throw new AggregateError([error, pause], 'REVOCATION_FAILED') }
+      throw error
+    }
+    const withdraw = !!withdrawal
+    const identity = digest([c.payloadDigest, k, withdraw])
+    // Make the pause visible to other workers before contending for
+    // the host writer. Keep the existing payload-bound identity for retries.
     const failures: unknown[] = []
-    try {
-      this.#source.write(() => {
-        scopedChange(this.#source.db, 'INSERT OR IGNORE INTO pauses VALUES(?)', identity)
-        check(one(this.#source.db, 'SELECT 1 FROM pauses WHERE identity=?', identity), 'PAUSE_NOT_SAVED')
-      }, 'pauses')
-      this.#blocked.delete(identity)
-    } catch (error) { failures.push(error) }
+    try { this.#pause(identity) } catch (error) { failures.push(error) }
     // A full staging store must not discard a revocation the host can
     // still save. Preserve each failed write for explicit retry.
     try {
       this.#host.write(() => {
-        verify()
+        requireThat(grant(this.#db, request).c.payloadDigest === c.payloadDigest, 'ID_CONFLICT')
         checkedRevocations(this.#db, c)
         isolatedChange(this.#db, `INSERT INTO revoked VALUES(?,?,?) ON CONFLICT(request,subject)
           DO UPDATE SET pending=max(pending,excluded.pending)`, c.requestId, k, Number(withdraw))
@@ -207,17 +250,14 @@ export class SimulatedHost implements Host {
     }
     if (failures.length) throw failures[0]
     // Only a completed withdrawal also satisfies a plain revocation.
-    const plain = digest([c.payloadDigest, k, false])
-    this.#source.write(() => {
-      scopedChange(this.#source.db, 'DELETE FROM pauses WHERE identity IN (?,?)', identity, plain)
-      check(!one(this.#source.db, 'SELECT 1 FROM pauses WHERE identity IN (?,?)', identity, plain), 'PAUSE_NOT_CLEARED')
-    }, 'pauses')
-    if (withdraw) this.#blocked.delete(digest([c.payloadDigest, k, false]))
+    const cleared = [identity, provisional]
+    if (withdraw) cleared.push(digest([c.payloadDigest, k, false]), unread(null))
+    this.#clearPauses(cleared)
   }
   revoke(requestId: string, subject: TargetKey) {
-    this.#revoke(grant(this.#db, requestId).c, subject, false)
+    this.#revoke(requestId, subject)
   }
-  withdraw(c: Command, subject: TargetKey) { this.#revoke(c, subject, true) }
+  withdraw(c: Command, subject: TargetKey) { this.#revoke(c.requestId, subject, c) }
   withdrawals() {
     return this.#host.snapshot(() => {
       // The two queues must agree. Looking only at pending revocations

@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { assertSharedCovers } from '../dist/index.js'
 import { createPlan, approvalFor } from '../dist/engine.js'
 import { requireCurrentMedia } from '../dist/execution.js'
 import { input } from '../examples/local.mjs'
@@ -66,10 +67,13 @@ test('T04 two current reports cannot disagree about a shared cover orientation i
     b.cover = structuredClone(a.cover)
     b.cover.report.diagnostics = { comment: 'alternative' }
     assert.equal(createPlan(data).state, 'READY')
+    assert.doesNotThrow(() => assertSharedCovers([a.cover,b.cover]))
     const s = b.cover.report.streamInventory[0]
     s.rotation = rotation
     if (rotation !== 180) [s.displayWidth,s.displayHeight] = [s.height,s.width]
     assert.equal(createPlan({...data,targets:[b]}).state, 'READY')
+    assert.throws(() => assertSharedCovers([a.cover,b.cover]), /CONFLICTING_COVER/)
+    assert.throws(() => assertSharedCovers([b.cover,a.cover]), /CONFLICTING_COVER/)
     assert.throws(() => createPlan(data), /CONFLICTING_COVER/)
     data.targets.reverse()
     assert.throws(() => createPlan(data), /CONFLICTING_COVER/)

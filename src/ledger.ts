@@ -119,17 +119,48 @@ interface Row {
   version: number; state: Status; body: string
 }
 
-export function stored(db: DatabaseSync, request: string): RecordSet | undefined {
+function checkedCommand(db: DatabaseSync, request: string) {
   const row = one<CommandRow>(db, 'SELECT * FROM commands WHERE request=?', request)
   if (!row) return
   const r = JSON.parse(row.data) as RecordSet
   const { command: c, ids, batchId } = r
   check(row.seal === digest(r) && row.approval === c.approval.approvalId && request === c.requestId &&
     batchId === row.batch && c.plan.schema === 'Plan/v1' && c.approval.schema === 'Approval/v1' &&
-    ids.length === (batchId === null ? 0 : c.plan.targets.length) && new Set(ids).size === ids.length,
+    Array.isArray(ids) && ids.length === (batchId === null ? 0 : c.plan.targets.length),
     'COMMAND_MISMATCH')
   verifyCommand(db, row.seal, c)
-  return freeze(r)
+  const targets = new Map(ids.map((id, i) => [id, c.plan.targets[i]]))
+  check(targets.size === ids.length, 'COMMAND_MISMATCH')
+  return { record: freeze(r), seal: row.seal, target: (id: string) => targets.get(id) }
+}
+export function stored(db: DatabaseSync, request: string): RecordSet | undefined {
+  return checkedCommand(db, request)?.record
+}
+
+// Only the frozen command is shared. Each target, its action history and
+// its evidence are still read and checked separately on every pass.
+type CommandIndex = NonNullable<ReturnType<typeof checkedCommand>>
+type ReadCommand = (request: string) => CommandIndex | undefined
+
+// One local index for one pass of the receipt transaction. On readback,
+// revalidate the complete saved command and compare it to the entry copy.
+export function receiptCommands(db: DatabaseSync) {
+  check(db.isTransaction, 'NO_TRANSACTION')
+  const seals = new Map<string, string>()
+  function pass(verify: boolean): ReadCommand {
+    const commands = new Map<string, CommandIndex>()
+    return request => {
+      const known = commands.get(request)
+      if (known) return known
+      const saved = checkedCommand(db, request)
+      if (!saved) return
+      if (verify) check(seals.get(request) === saved.seal, 'COMMAND_MISMATCH')
+      else seals.set(request, saved.seal)
+      commands.set(request, saved)
+      return saved
+    }
+  }
+  return { commands: pass(false), readback: pass(true) }
 }
 
 interface ObservationRow {
@@ -264,13 +295,14 @@ function verifyFacts(db: DatabaseSync, t: TargetState, target: PlannedTarget, le
   return history
 }
 
-export function original(db: DatabaseSync, targetId: string, known?: RecordSet, legacy = false): Original {
+export function original(db: DatabaseSync, targetId: string, read?: ReadCommand, legacy = false): Original {
   id(targetId)
   const row = one<Row>(db, 'SELECT * FROM targets WHERE id=?', targetId)
   requireThat(row, 'NOT_FOUND')
-  const r = known ?? stored(db, row.request)
+  const indexed = read ? read(row.request) : checkedCommand(db, row.request)
+  const r = indexed?.record
   const t = JSON.parse(row.body) as TargetState
-  const target = r?.command.plan.targets[r.ids.indexOf(targetId)]
+  const target = indexed?.target(targetId)
   const tip = one<{ version: number; seal: string }>(db,
     'SELECT * FROM history WHERE id=? ORDER BY version DESC LIMIT 1', targetId)
   check(target && r?.batchId && t.requestId === r.command.requestId &&
@@ -298,9 +330,10 @@ export function view(db: DatabaseSync, o: Original): TargetView {
 }
 export function batch(db: DatabaseSync, requestId: string, legacy = false): Batch | null {
   id(requestId)
-  const r = stored(db, requestId)
-  if (!r) return null
-  const targets = r.ids.map(targetId => view(db, original(db, targetId, r, legacy)))
+  const index = checkedCommand(db, requestId)
+  if (!index) return null
+  const r = index.record
+  const targets = r.ids.map(targetId => view(db, original(db, targetId, () => index, legacy)))
   return freeze({
     requestId, batchId: r.batchId, status: r.batchId === null ? 'WITHDRAWN' : 'REGISTERED',
     planDigest: r.command.plan.planDigest, targets, verified: targets.filter(t => t.verified).length,
@@ -409,8 +442,8 @@ export function appendVersion(db: DatabaseSync, t: TargetState) {
     t.version, t.state, JSON.stringify(t), t.targetId, old)
   change(db, 'INSERT INTO history VALUES(?,?,?)', t.targetId, t.version, digest(t))
 }
-export function verifySaved(db: DatabaseSync, t: TargetState) {
-  check(digest(original(db, t.targetId).state) === digest(t), 'INCOMPLETE_UPDATE')
+export function verifySaved(db: DatabaseSync, t: TargetState, read?: ReadCommand) {
+  check(digest(original(db, t.targetId, read).state) === digest(t), 'INCOMPLETE_UPDATE')
 }
 export function save(db: DatabaseSync, t: TargetState) {
   appendVersion(db, t)
@@ -550,11 +583,12 @@ export function register(db: DatabaseSync, c: Command, withdrawn: boolean): Reco
     else change(db, 'INSERT INTO guards VALUES(?,?,?)', subject, video, targetId)
     initial.push(t)
   }
-  const saved = stored(db, request)
+  const index = checkedCommand(db, request)
+  const saved = index?.record
   check(saved && digest(saved) === digest(r) &&
     all(db, 'SELECT id FROM targets WHERE request=?', request).length === ids.length, 'INCOMPLETE_BATCH')
   for (const t of initial) {
-    const o = original(db, t.targetId, saved)
+    const o = original(db, t.targetId, () => index)
     verifyLineage(db, o)
     check(digest(o.state) === digest(t) && one(db,
       'SELECT 1 FROM guards WHERE subject=? AND asset=? AND owner=?', key(t), video, t.targetId), 'INCOMPLETE_BATCH')

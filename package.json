@@ -1,6 +1,6 @@
 {
   "name": "@kongbu0621/media-publisher-core",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "type": "module",
   "files": [
     "dist/index.js",
@@ -72,8 +72,8 @@
     "@kongbu0621/media-quality-core": "file:../media-quality-core"
   },
   "peerDependencies": {
-    "@kongbu0621/media-platform-specs": "0.1.0-alpha.2",
+    "@kongbu0621/media-platform-specs": "0.1.0-alpha.3",
     "@kongbu0621/async-resource-scope": "0.1.0",
-    "@kongbu0621/media-quality-core": "0.1.0-alpha.2"
+    "@kongbu0621/media-quality-core": "0.1.0-alpha.3"
   }
 }

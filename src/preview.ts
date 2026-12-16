@@ -106,19 +106,17 @@ function snapshot(input: PreviewInput): PreviewInput {
 
 // Compare only file facts supported by Specs, independent of platform limits
 // or capability verdicts. A disputed input cannot invalidate another card.
-function checkSharedCovers(cards: readonly PreviewCard[]) {
+function supportedCover({ cover, decision }: PreviewCard): AssetReference[] {
+  if (!cover || decision.issues.some(({ path, code }) =>
+    (path === 'cover' || path.startsWith('cover.')) &&
+    !['LIMIT', 'DIMENSION_UNKNOWN', 'UNKNOWN_RULE'].includes(code))) return []
+  return [cover]
+}
+
+function checkSharedCovers(covers: readonly AssetReference[]) {
   type Facts = { byteLength: number; format: string | null; width: number | null; height: number | null }
   const seen = new Map<string, Facts>()
-  for (const { cover, decision } of cards) {
-    if (cover === null) continue
-    // Limit and rule findings do not dispute the media. Missing dimensions
-    // are handled one axis at a time, without inventing a measurement.
-    const disputed = decision.issues.some(
-      ({ path, code }) =>
-        (path === 'cover' || path.startsWith('cover.')) &&
-        !['LIMIT', 'DIMENSION_UNKNOWN', 'UNKNOWN_RULE'].includes(code)
-    )
-    if (disputed) continue
+  for (const cover of covers) {
     const { sha256, byteLength, format, inventory } = cover
     const image = inventory[0]
     if (!image) continue
@@ -140,7 +138,7 @@ function project({ video, targets }: PreviewInput, asOf: number, decide = evalua
   const cards = targets
     .map((target) => cardFor(target, video, asOf, ids, decide))
     .sort((a, b) => compare(a.platform, b.platform) || compare(a.stableAccountId, b.stableAccountId))
-  checkSharedCovers(cards)
+  checkSharedCovers(cards.flatMap(supportedCover))
   const content = {
     schema: 'PreviewPlan/v1',
     mode: 'LOCAL_ONLY',
@@ -186,24 +184,32 @@ export function simulatedTargets(): Pick<Target, 'profile' | 'capabilities'>[] {
   }))
 }
 
-// The engine requires a current full inspection for every write. A local
-// preview can also be reconstructed from a historical projection.
+// A local preview may contain historical projections. Only compare
+// directions from independently validated, current selections.
+function checkDirections(covers: readonly Asset[]) {
+  const directions = new Map<string, string>()
+  for (const { sha256, primary, report } of covers) {
+    const context = digest([sha256, primary, report.configDigest, report.toolchainDigest])
+    const stream = report.streamInventory.find(row => row.index === primary)
+    if (!stream) throw TypeError('INVALID_COVER')
+    const value = digest([stream.rotation ?? null, stream.displayWidth, stream.displayHeight])
+    if (directions.has(context) && directions.get(context) !== value) throw TypeError('CONFLICTING_COVER')
+    directions.set(context, value)
+  }
+}
+
+/** Compare independently verified selections before the whole plan is
+ * available. This does not establish validity or authorize any action. */
+export function assertSharedCovers(covers: readonly Asset[]): void {
+  digest(covers)
+  checkSharedCovers(covers.map(cover => reference(cover, 'COVER')))
+  checkDirections(covers)
+}
+
 export function forDelivery(input: PreviewInput): Preview {
   const data = snapshot(input)
   const preview = project(data, data.asOf, evaluateVerified)
-  if (preview.targets.every(t => t.decision.state === 'ALLOW')) {
-    // Cross-target agreement is a property of this plan. Validation of
-    // each individual measurement belongs to the inspection provider.
-    const directions = new Map<string, string>()
-    for (const { cover } of data.targets) {
-      if (!cover) continue
-      const { sha256, primary, report } = cover
-      const context = digest([sha256, primary, report.configDigest, report.toolchainDigest])
-      const stream = report.streamInventory.find(row => row.index === primary)!
-      const value = digest([stream.rotation ?? null, stream.displayWidth, stream.displayHeight])
-      if (directions.has(context) && directions.get(context) !== value) throw TypeError('CONFLICTING_COVER')
-      directions.set(context, value)
-    }
-  }
+  if (preview.targets.every(t => t.decision.state === 'ALLOW'))
+    checkDirections(data.targets.flatMap(t => t.cover ? [t.cover] : []))
   return preview
 }

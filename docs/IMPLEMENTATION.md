@@ -188,3 +188,11 @@ node docs/verification/faults.mjs
 2. 运行产品回归、次序矩阵、变异、独立安装和原设计故障模型。对照[状态与事务分工](ARCHITECTURE.md)，分别检查正式与重放入口、申请与最终交付的授权、交接中断和资源释放时序。
 3. 在候选目录运行 `node test/upgrade.mjs /absolute/path/to/built/alpha.2`。测试使用独立进程及全新目录，核对旧命令、旧批准、重启、计数、查询和撤回。不得对实际数据目录运行故障实验。
 4. 按[积压实验](PERFORMANCE.md)复测六类规模、素材内存与接续开销。计时仅供比较，必须同时核对 SQL 读行和最终状态。
+
+### alpha.4 增量复查
+
+前述升级脚本须分别以 alpha.2 和 [alpha.3](https://github.com/kongbu0621/media-publisher-core/commit/37542cc0c680e8f481d76777ff4529435a6e9fdf) 的已构建目录运行。每版使用自己的依赖。alpha.3 额外生成一份旧时可批准、当前解码范围无法支持声明时长的命令。重启后核对旧结果、拒绝新交付、撤回和零接收。完整回归包含以下定向入口。
+
+```sh
+node --test test/{final-port,revocation-read,port-lifetime,receiver-index,receipt-batch,media-contract}.test.mjs
+```

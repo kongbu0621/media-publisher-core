@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { content, copy, exact, freeze, hash, id, integer, key, requireThat } from './contract.js'
 import type { Action, RemoteObject, TargetKey } from './contract.js'
-import { appendVersion, asset, ensureBindings, forget, issued, original, settle, verifyObservation, verifySaved } from './ledger.js'
+import { appendVersion, asset, ensureBindings, forget, issued, original, receiptCommands, settle, verifyObservation, verifySaved } from './ledger.js'
 import { contradictsDelivery, include, negative, ordering, stages, type Evidence } from './state.js'
 import type { Operation, Original, Status } from './ledger.js'
 import { all, change, check, one } from './sqlite.js'
@@ -65,6 +65,7 @@ interface Snapshot {
 // and checking its final durable state.
 export function observeBatch(db: DatabaseSync, events: readonly Receipt[]): Receipt[] {
   check(db.isTransaction, 'NO_TRANSACTION')
+  const { commands, readback } = receiptCommands(db)
   const targets = new Map<string, Snapshot>()
   const firstWork = new Map<string, Receipt>()
   const disputes = new Set<string>()
@@ -73,7 +74,7 @@ export function observeBatch(db: DatabaseSync, events: readonly Receipt[]): Rece
   function load(id: string): Snapshot {
     const cached = targets.get(id)
     if (cached) return cached
-    const o = original(db, id)
+    const o = original(db, id, commands)
     const operations = new Map(o.state.operations.map(op => [op.operationId, op]))
     const evidence = new Map<string, Evidence>()
     for (const e of o.observations)
@@ -168,7 +169,7 @@ export function observeBatch(db: DatabaseSync, events: readonly Receipt[]): Rece
   }
 
   const accepted = uniqueReceipts(events).filter(observe)
-  for (const { original } of targets.values()) verifySaved(db, original.state)
+  for (const { original } of targets.values()) verifySaved(db, original.state, readback)
   return accepted
 }
 
