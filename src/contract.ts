@@ -1,6 +1,7 @@
 import { digest } from '@kongbu0621/media-platform-specs'
 import type { Asset, Decision } from '@kongbu0621/media-platform-specs'
-import { plan as preview, type Target } from './index.js'
+import { isEvidenceEnvelope, validateEvidence, evidenceContract } from '@kongbu0621/media-quality-core/evidence'
+import { forDelivery, plan as preview, type Target } from './preview.js'
 import { only } from './preview-data.js'
 
 export interface TargetKey { platform: string; stableAccountId: string }
@@ -124,17 +125,9 @@ function file(asset: Asset, slot: number): FileRef {
   integer(asset.primary)
   requireThat(asset.byteLength > 0, 'EMPTY_FILE')
   const r = asset.report
-  exact(r, 'schema inspector status reason inputSha256 byteLength configDigest toolchainDigest tools mode sampleMs inventoryComplete streamInventory checkedStreams containerDuration format imageIntegrity imageCheckVersion imageAspectChecked imageDisplayVersion webpLosslessPayload containerIntegrity audioSignal')
-  if (r.tools) exact(r.tools, 'ffmpeg ffprobe magick')
-  if (r.containerDuration) exact(r.containerDuration, 'numerator denominator unit source')
-  for (const row of r.streamInventory) {
-    exact(row, 'index kind attached default codec language width height displayWidth displayHeight displayTransformVerified geometryFrames rotation pixelAspect timeBase startPts streamDuration declaredFrames aviTimingSlots')
-    if (row.streamDuration) exact(row.streamDuration, 'numerator denominator unit source')
-  }
-  for (const row of r.checkedStreams) {
-    exact(row, 'index mode status frames reason exitCode range')
-    if (row.range) exact(row.range, 'start end timeBase')
-  }
+  // The producer owns the envelope. Completeness and revision checks
+  // are separate so a stale inspection never erases a recorded action.
+  requireThat(isEvidenceEnvelope(r), 'UNKNOWN_FIELD')
   hash(r.configDigest)
   hash(r.toolchainDigest)
   if (r.inputSha256 !== null) hash(r.inputSha256)
@@ -143,6 +136,15 @@ function file(asset: Asset, slot: number): FileRef {
     byteLength: asset.byteLength, mediaType: r.format ?? 'unknown', reportDigest: digest(r)
   }
 }
+export function currentMedia(c: Command, target: PlannedTarget): boolean {
+  function valid(asset: Asset, role: FileRef['role']) {
+    const { report, primary, sha256, byteLength } = asset
+    return validateEvidence(report, { role, primary, expected: { sha256, byteLength } }).state === 'ALLOW'
+  }
+  return evidenceContract === 'MediaEvidence/v1' && valid(c.plan.video, 'VIDEO') &&
+    (!target.input.cover || valid(target.input.cover, 'COVER'))
+}
+
 function scalar(step: Step): Action { return { step, slot: 0, partId: 0, offset: 0, length: 0 } }
 
 export function content(t: PlannedTarget, a: Action): string {
@@ -199,6 +201,10 @@ function steps(t: Destination, files: FileRef[], subject: TargetKey): Action[] {
 
 /** Build an immutable plan locally. No call to a runtime port. */
 export function createPlan(input: PlanInput): Plan {
+  return buildPlan(input, forDelivery)
+}
+
+function buildPlan(input: PlanInput, assess: typeof preview): Plan {
   const data = copy(input)
   exact(data, 'video targets asOf')
   integer(data.asOf)
@@ -230,7 +236,7 @@ export function createPlan(input: PlanInput): Plan {
     bySubject.set(key(subject), t)
     return { profile, capabilities, fields, ...(cover === undefined ? {} : { cover }) }
   })
-  const p = preview({ video: data.video, targets, asOf: data.asOf })
+  const p = assess({ video: data.video, targets, asOf: data.asOf })
   const selected = p.targets.map(card => {
     const t = bySubject.get(key(card))!
     const subject = { platform: card.platform, stableAccountId: card.stableAccountId }
@@ -255,9 +261,9 @@ export function createPlan(input: PlanInput): Plan {
   return freeze({ ...core, targets: selected, planDigest, asOf: data.asOf })
 }
 
-export function validatePlan(plan: Plan) {
+function validatePlan(plan: Plan, assess: typeof preview) {
   const safe = copy(plan)
-  const expected = createPlan({ video: safe.video, asOf: safe.asOf, targets: safe.targets.map(t => t.input) })
+  const expected = buildPlan({ video: safe.video, asOf: safe.asOf, targets: safe.targets.map(t => t.input) }, assess)
   requireThat(digest(safe) === digest(expected) && safe.state === 'READY', 'UNAPPROVABLE_PLAN')
   return expected
 }
@@ -278,7 +284,17 @@ export function approvalFor(requestId: string, approvalId: string, plan: Plan, s
   return freeze({ schema: 'Approval/v1', requestId, approvalId, approvedBy, authorizationRef, planDigest: plan.planDigest, subjects, startsAt, expiresAt })
 }
 export function command(requestId: string, plan: Plan, approval: Approval): Command {
-  const fixed = validatePlan(plan)
+  return bind(requestId, plan, approval, forDelivery)
+}
+
+// For readback, revocation and replay of prior registration only. Never
+// authorize a new write from a replayed decision.
+export function recordedCommand(requestId: string, plan: Plan, approval: Approval): Command {
+  return bind(requestId, plan, approval, preview)
+}
+
+function bind(requestId: string, plan: Plan, approval: Approval, assess: typeof preview): Command {
+  const fixed = validatePlan(plan, assess)
   const a = copy(approval)
   const expected = approvalFor(requestId, a.approvalId, fixed, a.startsAt, a.expiresAt, a.approvedBy, a.authorizationRef)
   requireThat(digest(a) === digest(expected), 'INVALID_APPROVAL')
@@ -293,7 +309,7 @@ const validated = new WeakMap<object, string>()
 export function verifyCommand(connection: object, seal: string, c: Command) {
   if (validated.get(connection) === seal) return
   try {
-    const rebuilt = command(c.requestId, c.plan, c.approval)
+    const rebuilt = recordedCommand(c.requestId, c.plan, c.approval)
     requireThat(digest(rebuilt) === digest(c), 'INVALID_BINDING')
   } catch (cause) {
     throw new Error('COMMAND_MISMATCH', { cause })

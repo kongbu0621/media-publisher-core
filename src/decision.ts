@@ -1,0 +1,62 @@
+import { randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
+import { copy, freeze, integer, requireThat, syncResult, type Command, type PlannedTarget } from './contract.js'
+import { checkAdapter, checkWindow, requireCurrentMedia, type Adapter } from './execution.js'
+import { isFinalCheck, type Checkpoint, type Host } from './ports.js'
+import { checkPending, type Ledger, type TargetState } from './ledger.js'
+
+export interface DecisionOptions<T> {
+  committed?: (result: T) => void
+  objects?: TargetState['objects']
+}
+
+// The controller prevents reentry. The host serializes the current grant,
+// the engine owns the ledger commit. No external I/O in either transaction.
+export function decide<T>(host: Host, store: Ledger, adapter: Adapter, term: string, point: Checkpoint,
+  c: Command, selected: readonly PlannedTarget[], work: (db: DatabaseSync, now: number) => T,
+  options: DecisionOptions<T>): T {
+  store.ready(term)
+  if (point !== 'LOOKUP') requireCurrentMedia(c, selected)
+  const nonce = randomUUID()
+  const subjects = selected.map(({ platform, stableAccountId }) => ({ platform, stableAccountId }))
+  let replies = 0, complete = false, open = true
+  let result: T
+  try {
+    // The initial attestation can trigger a revocation before the host
+    // takes its writer. Sample again on the side closest to the effect.
+    const attest = () => { for (const target of selected) checkAdapter(adapter, target) }
+    const final = isFinalCheck(point)
+    attest()
+    const { committed, objects } = options
+    const deadlines = objects?.length
+      ? { objectsExpireAt: objects.reduce((end, o) => Math.min(end, o.expiresAt), Number.MAX_SAFE_INTEGER) }
+      : {}
+    const returned: unknown = host.decide(freeze({ nonce, point, command: c, subjects, ...deadlines }), reply => {
+      requireThat(open && ++replies === 1, 'INVALID_REPLY')
+      requireThat(reply?.nonce === nonce && reply.allowed === true, 'DENIED')
+      const now = reply.now
+      integer(now)
+      checkWindow(c, selected, now, point === 'LOOKUP')
+      store.ready(term)
+      const links = reply.pending
+      const pending = links === undefined ? undefined : copy(links)
+      if (!final) attest()
+      result = store.write(db => {
+        checkPending(db, subjects, pending)
+        return work(db, now)
+      })
+      // A host reply can fail after our own transaction has committed.
+      // Keep the live owner for settlement even on that exit path.
+      committed?.(result)
+      // A queue scan and a full ownership walk can outlive the initial
+      // local identity sample. Stay inside the host decision for this check.
+      if (final) attest()
+      complete = true
+    })
+    syncResult(returned, 'NO_REPLY')
+    requireThat(replies <= 1, 'INVALID_REPLY')
+    requireThat(returned === undefined && complete, 'NO_REPLY')
+    store.ready(term)
+  } finally { open = false }
+  return result!
+}

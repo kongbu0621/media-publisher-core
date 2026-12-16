@@ -11,7 +11,7 @@ const run = (cwd, cmd, ...args) => execFileSync(cmd, args, { cwd, encoding: 'utf
 try {
   mkdirSync(consumer)
   const archives = []
-  for (const src of ['../media-platform-specs', '../async-resource-scope', '.']) {
+  for (const src of ['../media-quality-core', '../media-platform-specs', '../async-resource-scope', '.']) {
     const root = resolve(src)
     const metadata = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
     const stage = join(dir, metadata.name.split('/')[1])

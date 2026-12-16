@@ -6,53 +6,10 @@ import { digest } from '@kongbu0621/media-platform-specs'
 import { command, freeze, id, integer, key, requireThat, syncResult, verifyCommand } from './contract.js'
 import type { Approval, Command, Plan, TargetKey } from './contract.js'
 import { checkWindow } from './execution.js'
-import { receipt, type Receipt } from './events.js'
-import { all, check, directory, isolatedChange, one, scopedChange, SimulationStore } from './sqlite.js'
-
-export type Checkpoint = 'REGISTER' | 'CLAIM' | 'PERMIT' | 'DELIVER' | 'HANDOFF' | 'DISPLAY' | 'LOOKUP'
-export function isFinalCheck(point: Checkpoint) {
-  return point === 'DELIVER' || point === 'DISPLAY' || point === 'LOOKUP'
-}
-
-export interface Challenge {
-  nonce: string
-  point: Checkpoint
-  command: Command
-  subjects: readonly TargetKey[]
-  /** Exclusive deadline for the already uploaded objects needed at delivery. */
-  objectsExpireAt?: number
-}
-export interface Reply {
-  nonce: string
-  allowed: boolean
-  now: number
-  /** Unresolved links, for correlation against the controller's own ledger. */
-  pending?: readonly Pick<Receipt, 'targetId' | 'operationId'>[]
-}
-export interface Withdrawal { command: Command; subject: TargetKey }
-
-/** Trusted local host. The callback runs synchronously under the host's
- * serialization boundary. It must be invoked exactly once, never cached. */
-export interface Host {
-  access(requestId: string, purpose: 'READ' | 'STOP' | 'REPORT'): boolean
-  decide(challenge: Challenge, apply: (reply: Reply) => void): void
-  withdraw(command: Command, subject: TargetKey): void
-  withdrawals(): Withdrawal[]
-  confirmStop(item: Withdrawal): void
-  synchronize(): void
-  inbox(): Receipt[]
-  verify(event: Receipt): boolean
-  acknowledge(event: Receipt): void
-}
-
-export interface Sender {
-  /** Stable commit identity across pending() and verify(). If absent the
-   * sender must itself guarantee an atomic, current snapshot. */
-  progress?(): string
-  pending(): Receipt[]
-  verify(event: Receipt): boolean
-  acknowledge(event: Receipt): void
-}
+import { receipt, uniqueReceipts, type Receipt } from './events.js'
+import { all, check, directory, isolatedChange, one, scopedChange } from './sqlite.js'
+import { SimulationStore } from './queue.js'
+import { isFinalCheck, type Host, type Challenge, type Reply, type Sender, type Withdrawal } from './ports.js'
 
 // Only the built-in simulator can additionally check the underlying
 // SQLite commits without re-entering a sender port after the last sample.
@@ -127,29 +84,37 @@ function present(db: DatabaseSync, e: Receipt) {
   const row = one<{ data: string; seal: string }>(db, 'SELECT * FROM inbox WHERE event=?', e.eventId)
   return !!row && row.seal === digest(e) && digest(JSON.parse(row.data)) === row.seal
 }
-function keep(store: SimulationStore, e: Receipt) {
+// Each stage validates the complete incoming batch before writing. A
+// failed insert leaves ownership upstream, including for earlier members.
+function keep(store: SimulationStore, events: readonly Receipt[]) {
   const { db } = store
-  store.write(() => {
-    if (!present(db, e)) isolatedChange(db, 'INSERT INTO inbox VALUES(?,?,?)', e.eventId, JSON.stringify(e), digest(e))
+  store.retain(events, e => {
+    if (present(db, e)) return false
+    isolatedChange(db, 'INSERT INTO inbox VALUES(?,?,?)', e.eventId, JSON.stringify(e), digest(e))
     check(present(db, e), 'INBOX_NOT_SAVED')
-  }, 'retain')
+    return true
+  })
 }
-// The destination has already committed. Hold its local writer while
-// verifying the exact copy and acknowledging only that upstream event.
-// A crash before the ack leaves both durable copies available for replay.
-function handover(store: SimulationStore, e: Receipt, acknowledge: () => void) {
+
+// The destination has already committed. Re-read every copy under its
+// writer before the first upstream ack. A crash between commits can leave
+// duplicate originals, never an unowned remainder of a batch.
+function handover(store: SimulationStore, events: readonly Receipt[], acknowledge: () => void) {
   const destination = store.db
   store.write(() => {
-    check(present(destination, e), 'INBOX_NOT_SAVED')
+    for (const e of events) check(present(destination, e), 'INBOX_NOT_SAVED')
     store.checked('pending', () => { syncResult(acknowledge()) })
   })
 }
-function remove(store: SimulationStore, e: Receipt) {
+
+function remove(store: SimulationStore, events: readonly Receipt[]) {
   const { db } = store
   store.write(() => {
-    check(present(db, e))
-    isolatedChange(db, 'DELETE FROM inbox WHERE event=? AND seal=?', e.eventId, digest(e))
-    check(!one(db, 'SELECT 1 FROM inbox WHERE event=?', e.eventId), 'ACK_FAILURE')
+    for (const e of events) {
+      check(present(db, e))
+      isolatedChange(db, 'DELETE FROM inbox WHERE event=? AND seal=?', e.eventId, digest(e))
+      check(!one(db, 'SELECT 1 FROM inbox WHERE event=?', e.eventId), 'ACK_FAILURE')
+    }
   }, 'pending')
 }
 
@@ -286,6 +251,17 @@ export class SimulatedHost implements Host {
     })
   }
 
+  #senderEvents() {
+    // A port may recycle its buffers as soon as verification starts.
+    // Own every value before the first callback, including for admission.
+    return Array.from(syncResult(this.#sender.pending()), receipt)
+  }
+
+  #verified(envelopes: Receipt[]) {
+    for (const e of envelopes) check(syncResult(this.#sender.verify(e)) === true, 'UNVERIFIED_SOURCE')
+    return Object.freeze(uniqueReceipts(envelopes))
+  }
+
   #evidenceVersion() {
     const read = this.#sender.progress
     const stamp = read === undefined ? null : syncResult(read.call(this.#sender))
@@ -298,7 +274,10 @@ export class SimulatedHost implements Host {
     receiver?.checked('pending')
     this.#source.checked('pending')
     this.#host.checked('pending')
-    return JSON.stringify([receiver?.progress(), this.#source.progress()])
+    // A wrapped or independent sender has no private SQLite handle.
+    // Its local progress read must also bracket both clock samples.
+    if (!receiver) return this.#evidenceVersion()
+    return JSON.stringify([receiver.progress(), this.#source.progress()])
   }
 
   #unchanged(snapshot: string) {
@@ -350,12 +329,15 @@ export class SimulatedHost implements Host {
         // clock sample and allow an expired sibling to run after rollback.
         try {
           const snapshot = this.#evidenceVersion()
-          const events = [...syncResult(this.#sender.pending()), ...pending(this.#source.db), ...syncResult(this.inbox())]
-          for (const event of events) check(syncResult(this.#sender.verify(event)) === true, 'UNVERIFIED_SOURCE')
+          const events = this.#verified([
+            ...this.#senderEvents(), ...pending(this.#source.db), ...Array.from(syncResult(this.inbox()), receipt)
+          ])
+          const pendingSubjects = new Set(events.map(key))
           const revoked = checkedRevocations(this.#db, c)
+          const revokedSubjects = new Set(revoked.map(row => row.subject))
           for (const t of q.subjects) {
-            requireThat(!revoked.some(row => row.subject === key(t)), 'REVOKED')
-            requireThat(!events.some(e => key(e) === key(t)), 'EVIDENCE_PENDING')
+            requireThat(!revokedSubjects.has(key(t)), 'REVOKED')
+            requireThat(!pendingSubjects.has(key(t)), 'EVIDENCE_PENDING')
           }
           const before = this.#localVersion()
           this.#unchanged(snapshot)
@@ -401,18 +383,21 @@ export class SimulatedHost implements Host {
     this.#synced = false
     this.#host.progress()
     this.#evidenceVersion()
-    for (const raw of syncResult(this.#sender.pending())) {
-      const e = receipt(raw)
-      check(syncResult(this.#sender.verify(e)) === true, 'UNVERIFIED_SOURCE')
-      keep(this.#source, e)
+    const incoming = this.#verified(this.#senderEvents())
+    if (incoming.length) {
+      keep(this.#source, incoming)
       syncResult(this.#options.checkpoint?.('RETAINED'))
-      handover(this.#source, e, () => this.#sender.acknowledge(e))
+      handover(this.#source, incoming, () => {
+        if (incoming.length === 1) return this.#sender.acknowledge(incoming[0]!)
+        if (this.#sender.acknowledgeBatch) return this.#sender.acknowledgeBatch(incoming)
+        for (const e of incoming) syncResult(this.#sender.acknowledge(e))
+      })
     }
-    for (const e of this.#source.checked('pending', () => pending(this.#source.db))) {
-      check(syncResult(this.#sender.verify(e)) === true, 'UNVERIFIED_SOURCE')
-      keep(this.#host, e)
+    const retained = this.#verified(this.#source.checked('pending', () => pending(this.#source.db)))
+    if (retained.length) {
+      keep(this.#host, retained)
       syncResult(this.#options.checkpoint?.('STAGED'))
-      handover(this.#host, e, () => remove(this.#source, e))
+      handover(this.#host, retained, () => remove(this.#source, retained))
     }
     const snapshot = this.#evidenceVersion()
     for (const e of syncResult(this.inbox())) check(syncResult(this.verify(e)) === true, 'UNVERIFIED_INBOX')
@@ -424,9 +409,12 @@ export class SimulatedHost implements Host {
   }
   inbox() { return this.#host.checked('pending', () => pending(this.#db)) }
   verify(e: Receipt) { return present(this.#db, e) && syncResult(this.#sender.verify(e)) === true }
-  acknowledge(e: Receipt) {
-    check(syncResult(this.verify(e)) === true, 'UNVERIFIED_INBOX')
+  acknowledge(e: Receipt) { this.#acknowledge([e]) }
+  acknowledgeBatch(events: readonly Receipt[]) { this.#acknowledge(events.map(e => receipt(e))) }
+  #acknowledge(events: readonly Receipt[]) {
+    if (!events.length) return
+    for (const e of events) check(syncResult(this.verify(e)) === true, 'UNVERIFIED_INBOX')
     syncResult(this.#options.checkpoint?.('ACK'))
-    remove(this.#host, e)
+    remove(this.#host, events)
   }
 }

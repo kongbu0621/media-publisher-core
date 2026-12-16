@@ -4,9 +4,12 @@ import { closeSync, existsSync, openSync, realpathSync, statSync } from 'node:fs
 import { join } from 'node:path'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { freeze, id, integer, key, Refusal, requireThat, verifyCommand } from './contract.js'
-import type { Action, Command, Continuation, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
+import type { Action, Command, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
 import type { Receipt } from './events.js'
+import { issued, nextAction, project, stoppedState, stopping, transferable } from './state.js'
 import { all, chainSchema, change, check, Continuity, database, directory, one, scopedChange, transaction } from './sqlite.js'
+
+export { issued }
 
 const identitySchema = 'CREATE TABLE store_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL) STRICT'
 // Keep a second event-to-work binding, independent of the mutable result
@@ -107,9 +110,6 @@ export function version(v: number, room = 0) {
 export function expect(t: TargetState, expected: number, room = 0) {
   version(expected, room)
   requireThat(t.version === expected, 'VERSION_CONFLICT')
-}
-export function issued(t: TargetState) {
-  return t.operations.at(-1)
 }
 export function asset(o: Original) { return o.command.plan.video.sha256 }
 
@@ -290,15 +290,8 @@ export function original(db: DatabaseSync, targetId: string, known?: RecordSet, 
 
 export function view(db: DatabaseSync, o: Original): TargetView {
   const t = o.state
-  const latest = issued(t)?.latest
-  const verified = !t.disputed && t.state === 'PUBLISHED'
-  const effect = !verified || !latest?.visibility ? 'UNVERIFIED' :
-    latest.visibility === o.target.input.fields.visibility ? 'MATCH' : 'MISMATCH'
-  const next = t.disputed || ['HANDOFF', 'UNKNOWN', 'IN_FLIGHT', 'REVIEWING', 'ACCEPTED', 'SCHEDULED'].includes(t.state)
-    ? 'VERIFY_ONLY' : t.stopped ? 'NONE' : t.state === 'HANDOFF_PENDING' ? 'HANDOFF' :
-      ['QUEUED', 'UPLOADED', 'DRAFTED'].includes(t.state) && t.operations.length < o.target.steps.length ? 'RUN' : 'NONE'
   return freeze({
-    ...t, verified, effect, next, observations: o.observations,
+    ...t, ...project(o), observations: o.observations,
     reports: all<ManualReport>(db, 'SELECT source,work,time FROM reports WHERE id=? ORDER BY rowid', t.targetId),
     cleanup: all<{ op: string | null; resource: string }>(db, 'SELECT op,resource FROM cleanup WHERE id=? ORDER BY rowid', t.targetId)
   })
@@ -407,13 +400,21 @@ export function settle(db: DatabaseSync, t: TargetState, state: Status) {
     t.version + 1, state, op.latest?.eventId ?? null)
   t.state = op.status = state
 }
-export function save(db: DatabaseSync, t: TargetState) {
+// Record each transition, including intermediate versions of a receipt batch.
+// Close the transaction with verifySaved for every affected target.
+export function appendVersion(db: DatabaseSync, t: TargetState) {
   version(t.version, 1)
   const old = t.version++
   change(db, 'UPDATE targets SET version=?,state=?,body=? WHERE id=? AND version=?',
     t.version, t.state, JSON.stringify(t), t.targetId, old)
   change(db, 'INSERT INTO history VALUES(?,?,?)', t.targetId, t.version, digest(t))
+}
+export function verifySaved(db: DatabaseSync, t: TargetState) {
   check(digest(original(db, t.targetId).state) === digest(t), 'INCOMPLETE_UPDATE')
+}
+export function save(db: DatabaseSync, t: TargetState) {
+  appendVersion(db, t)
+  verifySaved(db, t)
 }
 // A stopped predecessor may acquire a newer receipt without invalidating
 // its transfer. Only the last outcome can advance after a valid release.
@@ -436,20 +437,6 @@ function releaseAt(db: DatabaseSync, parent: Original, version: number) {
   check(one(db, 'SELECT 1 FROM history WHERE id=? AND version=? AND seal=?',
     t.targetId, version, digest(past)), 'TRANSFER_MISMATCH')
   return past
-}
-
-function transferable(old: Original, target: PlannedTarget, video: string, prior: Continuation) {
-  const t = old.state
-  // A new cover can replace an already uploaded one. Never reuse it
-  // for the new bytes, drop an existing draft, or restart the video.
-  const replaced = target.files[1] && old.target.files[1] &&
-    target.files[1].sha256 !== old.target.files[1].sha256
-  const reusable = replaced ? t.objects.filter(obj => obj.action.slot !== 2) : t.objects
-  requireThat(t.stopped && key(t) === key(target) && !t.disputed && video === asset(old) &&
-    ['CANCELLED', 'NOT_SENT', 'REJECTED', 'UPLOADED', 'DRAFTED'].includes(t.state) &&
-    !t.operations.some(op => op.action.step === 'HANDOFF') &&
-    (!t.objects.length || digest(target.input.profile.selector) === digest(old.target.input.profile.selector)) &&
-    digest(reusable) === digest(prior.reuse), 'TRANSFER_BLOCKED')
 }
 
 // Each edge must be justified even if the successor inherited no objects.
@@ -583,20 +570,13 @@ export function canAttest(db: DatabaseSync, t: TargetState, holder?: Claim) {
     holder.op === op?.operationId && op.status === 'IN_FLIGHT' && !op.permit && live(db, holder)
 }
 
-function stoppedState(t: TargetState) {
-  return !t.objects.length ? 'CANCELLED' :
-    t.objects.at(-1)?.action.step === 'DRAFT' ? 'DRAFTED' : 'UPLOADED'
-}
-
 export function stop(db: DatabaseSync, t: TargetState, expected: number, holder?: Claim) {
   version(expected)
   if (t.stopped) return
   expect(t, expected, 1)
-  const current = issued(t)
-  if (!current) t.state = stoppedState(t)
-  if (current?.status === 'IN_FLIGHT' && !current.permit) {
-    settle(db, t, canAttest(db, t, holder) ? 'NOT_SENT' : 'UNKNOWN')
-  }
+  const after = stopping(t, canAttest(db, t, holder))
+  if (!issued(t)) t.state = after
+  else if (after !== t.state) settle(db, t, after)
   forget(db, t.targetId)
   t.stopped = true
   t.stop = { version: t.version + 1, state: t.state }
@@ -608,8 +588,7 @@ export function claim(db: DatabaseSync, o: Original, expected: number, term: str
   const { state: t, target } = o
   expect(t, expected, manual ? 3 : 5)
   owns(db, o)
-  requireThat(!t.stopped && (manual ? t.state === 'HANDOFF_PENDING' :
-    ['QUEUED', 'UPLOADED', 'DRAFTED'].includes(t.state)), 'NOT_RUNNABLE')
+  requireThat(nextAction(o) === (manual ? 'HANDOFF' : 'RUN'), 'NOT_RUNNABLE')
   const a = target.steps[t.operations.length]
   requireThat(a && (a.step === 'HANDOFF') === manual, 'WRONG_STEP')
   const c = { id: t.targetId, op: randomUUID(), token: randomUUID(), version: t.version + 1, term }

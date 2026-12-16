@@ -1,9 +1,20 @@
+import { isPromise } from 'node:util/types'
 import { createHash } from 'node:crypto'
 import { ResourceScope } from '@kongbu0621/async-resource-scope'
 import { digest, evaluate } from '@kongbu0621/media-platform-specs'
-import { content, freeze, requireThat, syncResult } from './contract.js'
+import { content, currentMedia, freeze, requireThat, syncResult } from './contract.js'
 import type { Action, Command, FileRef, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
 import type { Claim, Original } from './ledger.js'
+
+// Await can call an overridden then on a Promise subclass. A borrower
+// remains live until the native promise actually settles.
+export function settlement<T>(value: T): T | Promise<Awaited<T>> {
+  if (!isPromise(value) || (Object.getPrototypeOf(value) === Promise.prototype &&
+    !Object.hasOwn(value, 'constructor'))) return value
+  return new Promise<Awaited<T>>((resolve, reject) => {
+    Promise.prototype.then.call(value, resolve, reject)
+  })
+}
 
 export interface Reader {
   read(): Promise<Uint8Array>
@@ -35,6 +46,12 @@ export function checkAdapter(adapter: Adapter, t: PlannedTarget) {
   requireThat(syncResult(adapter.describe(t)) === revision(t) &&
     syncResult(adapter.checkIdentity(t)) === t.stableAccountId, 'ADAPTER_CHANGED')
 }
+// An old grant remains readable. Its media may no longer qualify for a
+// new effect under the installed evidence policy. Lookup is read-only.
+export function requireCurrentMedia(c: Command, selected: readonly PlannedTarget[]) {
+  for (const target of selected) requireThat(currentMedia(c, target), 'MEDIA_RECHECK_REQUIRED')
+}
+
 export function checkWindow(c: Command, selected: readonly PlannedTarget[], now: number, query: boolean) {
   requireThat(now >= c.approval.startsAt && now < c.approval.expiresAt, 'EXPIRED_APPROVAL')
   for (const target of selected) checkEvidence(target, now, query)
@@ -84,13 +101,18 @@ export class Lifetime {
       const reader = await this.scope.acquire('file-' + file.slot,
         () => media.open(file, this.signal), r => r.close(), 200)
       this.signal.throwIfAborted()
-      const raw = await reader.read()
+      const raw = await settlement(reader.read())
+      this.signal.throwIfAborted()
       requireThat(raw instanceof Uint8Array, 'INVALID_MEDIA')
-      const data = Buffer.from(raw)
+      requireThat(raw.byteLength === file.byteLength, 'MEDIA_CHANGED')
+      const data = new Uint8Array(raw)
       this.signal.throwIfAborted()
       requireThat(data.length === file.byteLength &&
         createHash('sha256').update(data).digest('hex') === file.sha256, 'MEDIA_CHANGED')
-      bytes.push(a.slot ? Buffer.from(data.subarray(a.offset, a.offset + a.length)) : data)
+      // Share only the already isolated whole-object snapshot. A part
+      // receives its own backing store, with no access to adjacent bytes.
+      bytes.push(a.slot && (a.offset || a.length !== data.length)
+        ? new Uint8Array(data.subarray(a.offset, a.offset + a.length)) : data)
     }
     return bytes
   }

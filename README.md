@@ -1,6 +1,6 @@
 # media-publisher-core
 
-**多平台媒体发布引擎 · P0b**
+**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.3**
 
 把审阅过的计划拆成独立目标，在本机 SQLite 保存每次提交、撤销、平台回执和恢复依据。重启后能区分已发布、仍在审核、已停止后续步骤和结果未知。内置适配器只模拟本机接收，不连接真实平台。
 
@@ -18,11 +18,18 @@
 
 引擎还会核对每条原始回执。即使最新查询省略了作品号，先前或迟到的作品关联仍会阻止错误接续。原件缺失或与绑定记录不符时，保留待办，先修复存储再恢复。详见[回执完整性测试](test/evidence.test.mjs)。
 
+## 从上一版升级
+
+清除旧构建产物，按下列版本重新安装和编译。新计划和写动作要求当前有效的完整检测依据。根入口预演仍能重放精简投影。只有通过 `/engine` 创建、经宿主授权并在交付前复核的计划可以执行。报告必须来自受信检测流程，示例中的固定值仅用于虚构数据。
+
+已登记命令仍能读取、停止、撤回和按原动作核对。需要重新检测时，不得将新报告覆盖到已批准的命令里。旧版兼容与索引恢复见[数据库说明](docs/DATABASE.md)。[积压实验](docs/PERFORMANCE.md)给出了完整的 48 组前后对照和未消除的开销。
+
 ## 运行
 
-使用 Node.js 24 和 npm。将下列两个同级依赖放在本仓的相邻同名目录，在各自目录先运行 `npm ci` 和 `npm run build`。精确版本与验证基线如下。
+使用 Node.js 24 和 npm。将下列三个同级依赖按顺序放在本仓的相邻同名目录，在各自目录先运行 `npm ci` 和 `npm run build`。精确版本与验证基线如下。
 
-- [media-platform-specs 0.1.0-alpha.1](https://github.com/kongbu0621/media-platform-specs/tree/dce1f28380cbc3f0b454fc2d1ea1b8e5d23bee43) 提供规范摘要和平台判定。
+- [media-quality-core 0.1.0-alpha.2](https://github.com/kongbu0621/media-quality-core/tree/253c6bd4ff730c0b874795c976e6a1f07995c729) 提供公开的媒体证据验证接口。
+- [media-platform-specs 0.1.0-alpha.2](https://github.com/kongbu0621/media-platform-specs/tree/f588835c397842f8190949088bbfc1b4884bb1a7) 提供规范摘要和平台判定。
 - [async-resource-scope 0.1.0](https://github.com/kongbu0621/async-resource-scope/tree/a06e45c1c072e12dc1f167d5967d57e3e6beb360) 管理每次运行的中断、借用与清理。
 
 在本仓运行以下命令。
@@ -34,13 +41,15 @@ node examples/local.mjs
 npm run test:matrix
 npm run test:mutations
 npm run test:pack
+npm run test:backlog
+node test/backlog.mjs media snapshot lineage retained
 npm pack
 ```
 
-独立使用时在三个已构建仓库分别运行 `npm pack`，将产出的三个包放在消费项目目录，执行以下命令。两个运行时 peer 均用准确版本，示例无需账号。
+独立使用时在四个已构建仓库分别运行 `npm pack`，将产出的四个包放在消费项目目录，执行以下命令。三个运行时 peer 均用准确版本，示例无需账号。
 
 ```sh
-npm install ./kongbu0621-media-platform-specs-0.1.0-alpha.1.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.2.tgz
+npm install ./kongbu0621-media-quality-core-0.1.0-alpha.2.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.2.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.3.tgz
 node node_modules/@kongbu0621/media-publisher-core/examples/local.mjs
 ```
 

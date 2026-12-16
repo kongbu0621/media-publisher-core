@@ -32,8 +32,8 @@ test('T01 T02 T03 T04 T18 T19 T26 T31 canonical plan and strict media evidence',
   const data = input()
   data.targets[0].fields.title = '1234'
   data.targets[0].profile.duration = { durationBasis: 'PRIMARY_VIDEO', unit: 's', numerator: '5', denominator: '2', inclusive: true }
-  data.video.report.streamInventory[0].streamDuration = { unit: 's', numerator: '2', denominator: '1' }
-  data.video.report.containerDuration = { unit: 's', numerator: '3', denominator: '1' }
+  data.video.report.streamInventory[0].streamDuration = { source: 'duration_ts', unit: 's', numerator: '2', denominator: '1' }
+  data.video.report.containerDuration = { source: 'format.duration', unit: 's', numerator: '3', denominator: '1' }
   assert.equal(createPlan(data).state, 'READY')
   data.targets[0].profile.duration.durationBasis = 'CONTAINER'
   assert.equal(createPlan(data).state, 'BLOCKED')

@@ -10,16 +10,30 @@ export function asset(ch = 'a', image = false) {
       schema: 'Inspection/v1',
       configDigest: 'c'.repeat(64),
       toolchainDigest: 'd'.repeat(64),
+      // Synthetic output of the reference inspector for these fixture bytes.
+      inspector: '0.1.0-alpha.2', reason: 'REQUEST_COVERED', sampleMs: null, audioSignal: 'UNKNOWN',
+      tools: {
+        ffprobe: 'fixture', ffmpeg: 'fixture',
+        binding: '905f722801b3423b71229237dedec305a925dba80a95cb5ff140fa850153d8b5'
+      },
+      ...(image ? {
+        imageIntegrity: 'PNG_CRC_IEND', imageCheckVersion: 6,
+        imageAspectChecked: true, imageDisplayVersion: 1
+      } : { containerIntegrity: 'ISO_BOXES' }),
       mode: 'FULL',
       status: 'COMPLETE',
       inventoryComplete: true,
       format: image ? 'png_pipe' : 'mov',
       containerDuration: null,
       streamInventory: [
-        { index: 0, attached: false, kind: 'video', width: 120, height: 160, streamDuration: null },
+        { index: 0, attached: false, kind: 'video', width: 120, height: 160, streamDuration: null,
+          default: true, codec: image ? 'png' : 'mpeg4', language: null, rotation: 0, pixelAspect: '1:1',
+          displayWidth: 120, displayHeight: 160, displayTransformVerified: true, timeBase: '1/10',
+          startPts: null, declaredFrames: null, ...(!image ? { geometryFrames: 10 } : {}) },
       ],
       checkedStreams: [
-        { index: 0, status: 'COMPLETE', mode: 'FULL', reason: 'EOF', frames: image ? 1 : 10, exitCode: 0 },
+        { index: 0, status: 'COMPLETE', mode: 'FULL', reason: 'EOF', frames: image ? 1 : 10, exitCode: 0,
+          range: { start: '0', end: image ? '1' : '10', timeBase: '1/10' } },
       ],
     },
   }

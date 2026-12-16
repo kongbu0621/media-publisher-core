@@ -1,9 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Publisher } from '../dist/engine.js'
-import { SimulatedHost } from '../dist/simulation.js'
-import { input } from '../examples/local.mjs'
-import { event, grant, rig } from './support.mjs'
+import { SimulatedHost, SimulatedPlatform } from '../dist/simulation.js'
+import { input, media } from '../examples/local.mjs'
+import { directory, event, grant, rig, sql } from './support.mjs'
 
 // The queue is local and synchronous, but reading it can outlive a grant.
 // An additional cut after the ledger callback models time spent checking
@@ -328,3 +328,45 @@ test('T08 T41 T53 a receiver commit during the registration sample cannot take t
   assert.equal(db('SELECT * FROM guards').length, 0)
   assert.equal(adapter.pending().length, 1)
 })
+
+// Public Sender ports can be wrappers, or independent receiver processes.
+// A receipt committed while sampling the final clock must still fence them.
+for (const point of ['DELIVER', 'DISPLAY', 'LOOKUP']) {
+  test('T41 T53 wrapped sender commit at final clock ' + point, async t => {
+    const dir = directory(t)
+    const adapter = new SimulatedPlatform(dir, { initialize: true, lost: () => point === 'LOOKUP' })
+    const sender = Object.fromEntries(['progress', 'pending', 'verify', 'acknowledge', 'acknowledgeBatch']
+      .map(k => [k, adapter[k].bind(adapter)]))
+    let armed = false, injected, lookups = 0
+    const host = new SimulatedHost(dir, sender, { initialize: true, clock() {
+      if (armed) {
+        armed = false
+        const row = sql(dir, 'SELECT body FROM targets WHERE id=?', 'execution', id)[0]
+        injected = event(JSON.parse(row.body))
+        adapter.emit(injected)
+      }
+      return 100
+    } })
+    const p = new Publisher({ directory: dir, host, adapter, media, initialize: true })
+    t.after(async () => { await p.close(); host.close(); adapter.close() })
+    p.recover()
+    const data = input()
+    if (point === 'DISPLAY') data.targets[0].mode = 'MANUAL'
+    const id = p.confirm(...grant(host, data)).targets[0].targetId
+    if (point === 'LOOKUP') await assert.rejects(p.run(id, 0), /RESPONSE_LOST/)
+    adapter.lookup = async () => { lookups++ }
+    const decide = host.decide.bind(host)
+    host.decide = (q, apply) => decide(q, reply => {
+      apply(reply)
+      armed = q.point === point
+    })
+    const run = point === 'LOOKUP' ? p.reconcile(id) :
+      point === 'DISPLAY' ? p.beginHandoff(id, 0) : p.run(id, 0)
+    await assert.rejects(run, /EVIDENCE_CHANGED/)
+    assert.ok(injected)
+    assert.equal(lookups, 0)
+    assert.equal(adapter.hits().length, Number(point === 'LOOKUP'))
+    assert.deepEqual(p.target(id).observations, [injected])
+    assert.equal(p.target(id).verified, true)
+  })
+}

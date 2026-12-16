@@ -1,25 +1,26 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { randomUUID } from 'node:crypto'
+import { decide, type DecisionOptions } from './decision.js'
+import { nextAction } from './state.js'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { CleanupReport } from '@kongbu0621/async-resource-scope'
-import { command, copy, exact, freeze, id, integer, key, requireThat, syncResult } from './contract.js'
+import { command, recordedCommand, copy, exact, freeze, id, integer, key, requireThat, syncResult } from './contract.js'
 import type { Approval, Command, Plan, PlannedTarget, TargetKey } from './contract.js'
 import {
-  batch, canAttest, checkGuard, checkPending, claim, expect, forget, issued, Ledger, original, permit,
+  batch, canAttest, checkGuard, claim, expect, forget, issued, Ledger, original, permit,
   register, save, settle, stop, stored, verifyClaim, view
 } from './ledger.js'
 import type { Claim, ManualReport, Original, TargetState, TargetView } from './ledger.js'
-import { checkAdapter, checkWindow, delivery, Lifetime, objectsValid } from './execution.js'
+import { settlement, requireCurrentMedia, delivery, Lifetime, objectsValid } from './execution.js'
 import type { Adapter, Media } from './execution.js'
-import { observe, receipt } from './events.js'
-import { isFinalCheck, type Checkpoint, type Host, type Withdrawal } from './host.js'
+import { observeBatch, receipt } from './events.js'
+import type { Checkpoint, Host, Withdrawal } from './ports.js'
 import { change, check, one, scopedChange, transaction } from './sqlite.js'
 
 export { createPlan, createPlan as plan, approvalFor, Refusal } from './contract.js'
 export { revision } from './execution.js'
 export type * from './contract.js'
-export type { Host, Checkpoint, Challenge, Reply, Withdrawal, Sender } from './host.js'
+export type { Host, Checkpoint, Challenge, Reply, Withdrawal, Sender } from './ports.js'
 export type { Adapter, Delivery, Media, Reader } from './execution.js'
 export type { Receipt, Result } from './events.js'
 export type { Batch, ManualReport, TargetState, TargetView, Operation, Status } from './ledger.js'
@@ -56,6 +57,7 @@ export class Publisher {
   readonly #checkpoint: Options['checkpoint']
   readonly #active = new Map<string, Lifetime>()
   readonly #calling = new AsyncLocalStorage<Lifetime>()
+  readonly #closed = Promise.withResolvers<void>()
   #closing?: Promise<void>
   #deciding = false
   #syncing = false
@@ -92,11 +94,15 @@ export class Publisher {
     try {
       for (const w of syncResult(this.#host.withdrawals())) this.#stopWithdrawal(w)
       syncResult(this.#host.synchronize())
-      for (const raw of syncResult(this.#host.inbox())) {
-        const e = receipt(raw)
-        check(syncResult(this.#host.verify(e)) === true, 'UNVERIFIED_INBOX')
-        if (this.#store.write(db => observe(db, e))) syncResult(this.#host.acknowledge(e))
-      }
+      // No host callback during ledger writes. The commit includes every
+      // dispute and proof. Only matched, durably verified events can leave.
+      const pending = syncResult(this.#host.inbox()).map(raw => receipt(raw))
+      for (const e of pending) check(syncResult(this.#host.verify(e)) === true, 'UNVERIFIED_INBOX')
+      if (!pending.length) return
+      const accepted = this.#store.write(db => observeBatch(db, pending))
+      if (accepted.length > 1 && this.#host.acknowledgeBatch) {
+        syncResult(this.#host.acknowledgeBatch(Object.freeze(accepted)))
+      } else for (const e of accepted) syncResult(this.#host.acknowledge(e))
     } catch (error) {
       this.#store.term = undefined
       throw error
@@ -118,65 +124,19 @@ export class Publisher {
     return view(this.#store.db, this.#load(targetId))
   }
 
-  // Release both local transactions before calling the adapter. No await
-  // between the final synchronous decision and the delivery.
   #decide<T>(term: string, point: Checkpoint, c: Command, selected: readonly PlannedTarget[],
-    work: (db: DatabaseSync, now: number) => T, options: {
-      committed?: (result: T) => void
-      objects?: TargetState['objects']
-    } = {}): T {
+    work: (db: DatabaseSync, now: number) => T, options: DecisionOptions<T> = {}): T {
     this.#open()
-    this.#store.ready(term)
-    const nonce = randomUUID()
-    const subjects = selected.map(({ platform, stableAccountId }) => ({ platform, stableAccountId }))
-    let replies = 0, complete = false, open = true
-    let result: T
     this.#deciding = true
-    try {
-      // The initial attestation can trigger a revocation before the host
-      // takes its writer. Sample again on the side closest to the effect.
-      const attest = () => { for (const target of selected) checkAdapter(this.#adapter, target) }
-      const final = isFinalCheck(point)
-      attest()
-      const { committed, objects } = options
-      const deadlines = objects?.length
-        ? { objectsExpireAt: objects.reduce((end, o) => Math.min(end, o.expiresAt), Number.MAX_SAFE_INTEGER) }
-        : {}
-      const returned: unknown = this.#host.decide(freeze({ nonce, point, command: c, subjects, ...deadlines }), reply => {
-        requireThat(open && ++replies === 1, 'INVALID_REPLY')
-        requireThat(reply?.nonce === nonce && reply.allowed === true, 'DENIED')
-        const now = reply.now
-        integer(now)
-        checkWindow(c, selected, now, point === 'LOOKUP')
-        this.#store.ready(term)
-        const links = reply.pending
-        const pending = links === undefined ? undefined : copy(links)
-        if (!final) attest()
-        result = this.#store.write(db => {
-          checkPending(db, subjects, pending)
-          return work(db, now)
-        })
-        // A host reply can fail after our own transaction has committed.
-        // Keep the live owner for settlement even on that exit path.
-        committed?.(result)
-        // A queue scan and a full ownership walk can outlive the initial
-        // local identity sample. Stay inside the host decision for this check.
-        if (final) attest()
-        complete = true
-      })
-      syncResult(returned, 'NO_REPLY')
-      requireThat(replies <= 1, 'INVALID_REPLY')
-      requireThat(returned === undefined && complete, 'NO_REPLY')
-      this.#store.ready(term)
-    } finally { open = false; this.#deciding = false }
-    return result!
+    try { return decide(this.#host, this.#store, this.#adapter, term, point, c, selected, work, options) }
+    finally { this.#deciding = false }
   }
 
   confirm(requestId: string, plan: Plan, approval: Approval) {
     this.#open()
-    const c = command(requestId, plan, approval)
     this.#access(requestId, 'READ')
     const record = stored(this.#store.db, requestId)
+    const c = record ? recordedCommand(requestId, plan, approval) : command(requestId, plan, approval)
     if (record) requireThat(record.command.payloadDigest === c.payloadDigest, 'ID_CONFLICT')
     else this.#decide(this.#store.ready(), 'REGISTER', c, c.plan.targets, db => register(db, c, false))
     return this.get(requestId)!
@@ -231,7 +191,7 @@ export class Publisher {
   withdraw(requestId: string, plan: Plan, approval: Approval, subject: TargetKey) {
     this.#open()
     this.#access(requestId, 'STOP')
-    const c = command(requestId, plan, approval)
+    const c = recordedCommand(requestId, plan, approval)
     const chosen = freeze({ platform: subject.platform, stableAccountId: subject.stableAccountId })
     requireThat(c.plan.targets.some(t => key(t) === key(chosen)), 'WRONG_SUBJECT')
     this.#stopReply(this.#host.withdraw(c, chosen))
@@ -239,7 +199,7 @@ export class Publisher {
   }
   #stopWithdrawal(w: Withdrawal) {
     const { requestId, plan, approval } = w.command
-    const c = command(requestId, plan, approval)
+    const c = recordedCommand(requestId, plan, approval)
     const index = c.plan.targets.findIndex(t => key(t) === key(w.subject))
     requireThat(index >= 0, 'WRONG_SUBJECT')
     this.#commitStop('withdraw', db => {
@@ -282,12 +242,18 @@ export class Publisher {
     requireThat(!this.#active.has(targetId), 'ALREADY_ACTIVE')
     const o = this.#load(targetId)
     expect(o.state, expected)
-    requireThat(view(this.#store.db, o).next === mode, 'NOT_RUNNABLE')
+    requireThat(nextAction(o) === mode, 'NOT_RUNNABLE')
+    if (mode !== 'VERIFY_ONLY') requireCurrentMedia(o.command, [o.target])
     if (mode !== 'VERIFY_ONLY') checkGuard(this.#store.db, o)
     const life = new Lifetime(o.state.stopped)
-    this.#active.set(targetId, life)
     const errors: unknown[] = []
     const done = Promise.withResolvers<void>()
+    // Promise initialization hooks can close or reserve this target while
+    // constructing a lifetime. Publish it only if still current.
+    this.#open()
+    this.#store.ready(term)
+    requireThat(!this.#active.has(targetId), 'ALREADY_ACTIVE')
+    this.#active.set(targetId, life)
     try {
       this.#calling.run(life, () => {
         life.scope.task('borrowers', async () => {
@@ -350,11 +316,11 @@ export class Publisher {
           (db, now) => claim(db, current(db, now), version, term, manual),
           { committed: v => { life.claim = v; life.operationId = v.op } })
         if (!manual) {
-          await this.#checkpoint?.('INTENT', targetId)
+          await settlement(this.#checkpoint?.('INTENT', targetId))
           life.signal.throwIfAborted()
           this.#decide(term, 'PERMIT', c, [target], (db, now) => permit(db, current(db, now), token))
         }
-        await this.#checkpoint?.(manual ? 'HANDOFF' : 'PERMITTED', targetId)
+        await settlement(this.#checkpoint?.(manual ? 'HANDOFF' : 'PERMITTED', targetId))
         life.signal.throwIfAborted()
         const d = this.#decide(term, manual ? 'DISPLAY' : 'DELIVER', c, [target], (db, now) => {
           const record = current(db, now)
@@ -366,7 +332,7 @@ export class Publisher {
       }
     } catch (error) { errors.push(error) }
     if (pending) {
-      try { await pending } catch (error) { errors.push(error) }
+      try { await settlement(pending) } catch (error) { errors.push(error) }
     }
     const owner = life.claim
     // A lookup can durably stage a receipt and then throw before it
@@ -400,8 +366,10 @@ export class Publisher {
     requireThat(!caller || ![...this.#active.values()].includes(caller), 'REENTRANT_CLOSE')
     requireThat(!this.#deciding && !this.#syncing, 'CONTROLLER_UNAVAILABLE')
     if (!this.#closing) {
+      this.#closing = this.#closed.promise
       const lives = [...this.#active.values()]
-      this.#closing = Promise.all(lives.map(l => l.finished.promise)).then(() => this.#store.close())
+      Promise.all(lives.map(l => l.finished.promise)).then(() => this.#store.close())
+        .then(this.#closed.resolve, this.#closed.reject)
       for (const id of this.#active.keys()) this.#interrupt(id)
     }
     return this.#closing

@@ -3,9 +3,11 @@ import { digest } from '@kongbu0621/media-platform-specs'
 import { freeze, key, syncResult } from './contract.js'
 import type { PlannedTarget } from './contract.js'
 import { receipt, type Receipt } from './events.js'
-import { revision, type Adapter, type Delivery } from './execution.js'
-import { bindReceiver, type Sender } from './host.js'
-import { all, check, directory, isolatedChange, one, SimulationStore } from './sqlite.js'
+import { revision, settlement, type Adapter, type Delivery } from './execution.js'
+import { bindReceiver } from './host.js'
+import type { Sender } from './ports.js'
+import { SimulationStore } from './queue.js'
+import { all, check, directory, isolatedChange, one, transaction } from './sqlite.js'
 export { SimulatedHost } from './host.js'
 export type { HostOptions } from './host.js'
 
@@ -21,6 +23,10 @@ const schema = `CREATE TABLE hits(seq INTEGER PRIMARY KEY, op TEXT NOT NULL, id 
  subject TEXT NOT NULL, step TEXT NOT NULL, event TEXT, data TEXT NOT NULL) STRICT;
 CREATE TABLE events(event TEXT PRIMARY KEY, data TEXT NOT NULL, seal TEXT NOT NULL,
  pending INTEGER NOT NULL CHECK(pending IN (0,1))) STRICT`
+// Keep both orderings proportional to pending receipts, even when most
+// events are already acknowledged. Existing v2 stores gain indexes only.
+const pendingIndexes = `CREATE INDEX IF NOT EXISTS receiver_pending ON events(pending,event) WHERE pending=1;
+CREATE INDEX IF NOT EXISTS receiver_pending_rows ON events(pending) WHERE pending=1`
 type EventRow = { event: string; data: string; seal: string; pending: number }
 function decode(row: EventRow) {
   const e = receipt(JSON.parse(row.data))
@@ -36,7 +42,15 @@ export class SimulatedPlatform implements Adapter, Sender {
   constructor(path: string, options: Simulation = {}) {
     this.#options = options
     this.#store = new SimulationStore(directory(path), 'receiver', schema, options.initialize === true)
-    bindReceiver(this, this.#store)
+    try {
+      if (one<{ n: number }>(this.#db, `SELECT count(*) n FROM sqlite_schema
+        WHERE type='index' AND tbl_name='events' AND name IN ('receiver_pending','receiver_pending_rows')`)?.n !== 2)
+        transaction(this.#db, () => this.#db.exec(pendingIndexes))
+      bindReceiver(this, this.#store)
+    } catch (error) {
+      this.#store.close()
+      throw error
+    }
   }
   close() { this.#store.close() }
   describe(t: PlannedTarget) { return revision(t) }
@@ -49,9 +63,14 @@ export class SimulatedPlatform implements Adapter, Sender {
     isolatedChange(this.#db, 'INSERT INTO events VALUES(?,?,?,?)', e.eventId, JSON.stringify(e), digest(e), Number(pending))
     check(syncResult(this.verify(e)) === true)
   }
-  emit(raw: Receipt) {
-    const e = receipt(raw)
-    this.#store.write(() => this.#record(e, true), 'pending')
+  emit(raw: Receipt) { this.emitBatch([raw]) }
+  /** Enqueue a burst in one witnessed transaction. Never call perform again. */
+  emitBatch(raw: readonly Receipt[]) {
+    const events = raw.map(e => receipt(e))
+    if (!events.length) return
+    this.#store.write(() => {
+      for (const e of events) this.#record(e, true)
+    }, 'pending')
   }
   #hit(d: Delivery, event: string | null) {
     isolatedChange(this.#db, 'INSERT INTO hits(op,id,subject,step,event,data) VALUES(?,?,?,?,?,?)',
@@ -60,11 +79,12 @@ export class SimulatedPlatform implements Adapter, Sender {
   async handoff(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
     signal.throwIfAborted()
     this.#store.write(() => this.#hit(d, null))
-    await this.#options.accepted?.(d, bytes, signal)
+    await settlement(this.#options.accepted?.(d, bytes, signal))
   }
   async perform(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
     signal.throwIfAborted()
     check(!syncResult(this.#options.offline?.()), 'OFFLINE')
+    signal.throwIfAborted()
     const { platform, stableAccountId, targetId, operationId, action, contentDigest } = d
     const binding = { platform, stableAccountId, targetId, operationId, action }
     const final = action.step === 'FINAL_SUBMIT'
@@ -76,17 +96,20 @@ export class SimulatedPlatform implements Adapter, Sender {
       workId: final ? randomUUID() : null, visibility: final ? d.target.input.fields.visibility! : null,
       ...syncResult(this.#options.result?.(d))
     })
+    signal.throwIfAborted()
     const lost = syncResult(this.#options.lost?.(d)) === true
+    signal.throwIfAborted()
     this.#store.write(() => {
       this.#hit(d, e.eventId)
       this.#record(e, !lost)
     }, 'pending')
-    await this.#options.accepted?.(d, bytes, signal)
+    await settlement(this.#options.accepted?.(d, bytes, signal))
     if (lost) throw Error('RESPONSE_LOST')
   }
   async lookup(d: Delivery, signal: AbortSignal) {
     signal.throwIfAborted()
     check(!syncResult(this.#options.offline?.()), 'OFFLINE')
+    signal.throwIfAborted()
     const row = one<{ event: string | null }>(this.#db,
       'SELECT event FROM hits WHERE op=? AND id=? AND subject=? AND step=?',
       d.operationId, d.targetId, key(d), d.action.step)
@@ -103,11 +126,16 @@ export class SimulatedPlatform implements Adapter, Sender {
     const row = one<EventRow>(this.#db, 'SELECT * FROM events WHERE event=?', e.eventId)
     return !!row && digest(e) === digest(decode(row))
   }
-  acknowledge(e: Receipt) {
+  acknowledge(e: Receipt) { this.#acknowledge([e]) }
+  acknowledgeBatch(events: readonly Receipt[]) { this.#acknowledge(events.map(e => receipt(e))) }
+  #acknowledge(events: readonly Receipt[]) {
+    if (!events.length) return
     this.#store.write(() => {
-      check(syncResult(this.verify(e)) === true)
-      isolatedChange(this.#db, 'UPDATE events SET pending=0 WHERE event=? AND pending=1', e.eventId)
-      check(one(this.#db, 'SELECT 1 FROM events WHERE event=? AND pending=0', e.eventId))
+      for (const e of events) {
+        check(syncResult(this.verify(e)) === true)
+        isolatedChange(this.#db, 'UPDATE events SET pending=0 WHERE event=? AND pending=1', e.eventId)
+        check(one(this.#db, 'SELECT 1 FROM events WHERE event=? AND pending=0', e.eventId))
+      }
     }, 'pending')
   }
 }
