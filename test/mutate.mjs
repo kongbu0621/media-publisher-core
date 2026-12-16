@@ -126,7 +126,15 @@ const mutations = [
   ['host', 'end < q.objectsExpireAt', 'end <= q.objectsExpireAt', 'decision', 'earliest remote deadline'],
   ['engine', 'Math.min(end, o.expiresAt)', 'o.expiresAt', 'decision', 'earliest remote deadline belongs to slot 1'],
   ['engine', 'if (!final)\n                    attest();', 'void 0;', 'decision', 'authority after queue scan HANDOFF'],
-  ['engine', 'if (final)\n                    attest();', 'void 0;', 'decision', 'identity check can expose a late revocation']
+  ['engine', 'if (final)\n                    attest();', 'void 0;', 'decision', 'identity check can expose a late revocation'],
+  ['engine', 'new Lifetime(o.state.stopped)', 'new Lifetime(false)',
+    'stop-replay', 'repeated stop preserves a later lookup DIRECT'],
+  ['engine', "!active.startedStopped || reason === 'withdraw'", '!active.startedStopped',
+    'stop-replay', 'a new withdrawal still interrupts lookup'],
+  ['engine', '!active.startedStopped', '!t.stopped',
+    'stop-replay', 'retry still owes the original borrower'],
+  ['engine', "this.#commitStop('cancel',", "this.#commitStop('withdraw',",
+    'stop-replay', 'repeated stop preserves a later lookup MANUAL']
 ]
 const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
 try {

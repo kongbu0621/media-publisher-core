@@ -185,7 +185,8 @@ export class Publisher {
     const claim = this.#active.get(id)?.claim
     return claim && claim.term === this.#store.term ? claim : undefined
   }
-  #commitStop(select: (db: DatabaseSync) => { t: TargetState; expected: number } | undefined) {
+  #commitStop(reason: 'cancel' | 'withdraw',
+    select: (db: DatabaseSync) => { t: TargetState; expected: number } | undefined) {
     let id: string | undefined
     try {
       const stopped = this.#store.write(db => {
@@ -193,8 +194,12 @@ export class Publisher {
         if (!selected) return
         const { t, expected } = selected
         stop(db, t, expected, this.#holder(t.targetId))
-        id = t.targetId
-        return original(db, id).state.stop!
+        // A retry can still owe the original borrower an interrupt after
+        // failed stop readback. Only a lookup admitted after that stop is
+        // independent of it. Withdrawal revokes the lookup's authority too.
+        const active = this.#active.get(t.targetId)
+        if (active && (!active.startedStopped || reason === 'withdraw')) id = t.targetId
+        return original(db, t.targetId).state.stop!
       })
       if (id) this.#interrupt(id)
       return stopped
@@ -214,7 +219,7 @@ export class Publisher {
   cancel(targetId: string, expected: number) {
     this.#open()
     this.#load(targetId, 'STOP')
-    return freeze(this.#commitStop(db => ({ t: original(db, targetId).state, expected }))!)
+    return freeze(this.#commitStop('cancel', db => ({ t: original(db, targetId).state, expected }))!)
   }
   #stopReply(result: void) {
     try { syncResult(result) }
@@ -237,7 +242,7 @@ export class Publisher {
     const c = command(requestId, plan, approval)
     const index = c.plan.targets.findIndex(t => key(t) === key(w.subject))
     requireThat(index >= 0, 'WRONG_SUBJECT')
-    this.#commitStop(db => {
+    this.#commitStop('withdraw', db => {
       const r = register(db, c, true)
       if (!r.batchId) return
       const t = original(db, r.ids[index]!).state
@@ -279,7 +284,7 @@ export class Publisher {
     expect(o.state, expected)
     requireThat(view(this.#store.db, o).next === mode, 'NOT_RUNNABLE')
     if (mode !== 'VERIFY_ONLY') checkGuard(this.#store.db, o)
-    const life = new Lifetime()
+    const life = new Lifetime(o.state.stopped)
     this.#active.set(targetId, life)
     const errors: unknown[] = []
     const done = Promise.withResolvers<void>()

@@ -71,7 +71,7 @@ export class Lifetime {
   readonly finished = Promise.withResolvers<void>()
   operationId: string | null = null
   claim?: Claim
-  constructor() {
+  constructor(readonly startedStopped: boolean) {
     this.scope.defer('interrupt', () => this.interrupt.abort(), 0)
   }
   get signal() { return this.interrupt.signal }
