@@ -5,15 +5,22 @@ import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { command, freeze, id, integer, key, requireThat, syncResult, verifyCommand } from './contract.js'
 import type { Approval, Command, Plan, TargetKey } from './contract.js'
+import { checkWindow } from './execution.js'
 import { receipt, type Receipt } from './events.js'
 import { all, check, directory, isolatedChange, one, scopedChange, SimulationStore } from './sqlite.js'
 
 export type Checkpoint = 'REGISTER' | 'CLAIM' | 'PERMIT' | 'DELIVER' | 'HANDOFF' | 'DISPLAY' | 'LOOKUP'
+export function isFinalCheck(point: Checkpoint) {
+  return point === 'DELIVER' || point === 'DISPLAY' || point === 'LOOKUP'
+}
+
 export interface Challenge {
   nonce: string
   point: Checkpoint
   command: Command
   subjects: readonly TargetKey[]
+  /** Exclusive deadline for the already uploaded objects needed at delivery. */
+  objectsExpireAt?: number
 }
 export interface Reply {
   nonce: string
@@ -45,6 +52,13 @@ export interface Sender {
   pending(): Receipt[]
   verify(event: Receipt): boolean
   acknowledge(event: Receipt): void
+}
+
+// Only the built-in simulator can additionally check the underlying
+// SQLite commits without re-entering a sender port after the last sample.
+const receivers = new WeakMap<Sender, SimulationStore>()
+export function bindReceiver(sender: Sender, store: SimulationStore) {
+  receivers.set(sender, store)
 }
 
 const queue = `CREATE TABLE inbox(event TEXT PRIMARY KEY, data TEXT NOT NULL, seal TEXT NOT NULL) STRICT`
@@ -277,27 +291,59 @@ export class SimulatedHost implements Host {
     return JSON.stringify([stamp, this.#source.progress()])
   }
 
+  #localVersion() {
+    return JSON.stringify([receivers.get(this.#sender)?.progress(), this.#source.progress()])
+  }
+
+  #unchanged(snapshot: string) {
+    this.#requireReady()
+    requireThat(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED')
+  }
+
+  #requireEpoch(nonce: string, epoch: string) {
+    requireThat(this.#current(nonce) === epoch, 'HOST_CHANGED')
+  }
+
+  #sample(saved: { last: number }) {
+    const now = this.#options.clock ? syncResult(this.#options.clock()) : Date.now()
+    integer(now)
+    requireThat(now >= saved.last && now >= this.#lastSample, 'CLOCK_ROLLBACK')
+    this.#lastSample = now
+    return now
+  }
+
+  #decisionTime(epoch: string, saved: { last: number }) {
+    // The supervisor can take time to respond. Never reuse the timestamp
+    // or the nonce from before that confirmation.
+    this.#requireEpoch(randomUUID(), epoch)
+    return this.#sample(saved)
+  }
+
+  #saveTime(last: number) {
+    const now = this.#lastSample
+    if (now > last) isolatedChange(this.#db, 'UPDATE clock SET last=?', now)
+    check(one(this.#db, 'SELECT 1 FROM clock WHERE last=?', now))
+  }
+
   decide(q: Challenge, apply: (reply: Reply) => void) {
     // An expired decision still advances the high-water mark. A refusal
     // must not roll back the host clock and resurrect the same approval.
     const failures: unknown[] = []
-    let snapshot: string | undefined
+    let local: string | undefined
     try {
       this.#host.write(() => {
         const { c, epoch } = grant(this.#db, q.command.requestId)
-        requireThat(c.payloadDigest === q.command.payloadDigest && this.#current(q.nonce) === epoch, 'HOST_CHANGED')
+        requireThat(c.payloadDigest === q.command.payloadDigest, 'HOST_CHANGED')
+        this.#requireEpoch(q.nonce, epoch)
         this.#requireReady()
-        const now = this.#options.clock ? syncResult(this.#options.clock()) : Date.now()
-        integer(now)
         const saved = one<{ last: number }>(this.#db, 'SELECT last FROM clock')
-        requireThat(saved && now >= saved.last && now >= this.#lastSample, 'CLOCK_ROLLBACK')
-        this.#lastSample = now
-        if (now > saved.last) isolatedChange(this.#db, 'UPDATE clock SET last=?', now)
-        check(one(this.#db, 'SELECT 1 FROM clock WHERE last=?', now))
+        check(saved, 'CLOCK_ROLLBACK')
+        const initial = this.#sample(saved)
+        this.#saveTime(saved.last)
         // A refusal or unavailable evidence source must not forget a valid
         // clock sample and allow an expired sibling to run after rollback.
         try {
-          snapshot = this.#evidenceVersion()
+          const snapshot = this.#evidenceVersion()
           const events = [...syncResult(this.#sender.pending()), ...pending(this.#source.db), ...syncResult(this.inbox())]
           for (const event of events) check(syncResult(this.#sender.verify(event)) === true, 'UNVERIFIED_SOURCE')
           const revoked = checkedRevocations(this.#db, c)
@@ -305,20 +351,43 @@ export class SimulatedHost implements Host {
             requireThat(!revoked.some(row => row.subject === key(t)), 'REVOKED')
             requireThat(!events.some(e => key(e) === key(t)), 'EVIDENCE_PENDING')
           }
+          const before = this.#localVersion()
+          this.#unchanged(snapshot)
+          const now = this.#decisionTime(epoch, saved)
+          requireThat(this.#localVersion() === before, 'EVIDENCE_CHANGED')
           this.#requireReady()
-          requireThat(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED')
           // The host knows the declared subject. Only the ledger can
           // establish which subject owns each target or operation ID.
           const links = events.map(({ targetId, operationId }) => ({ targetId, operationId }))
           syncResult(apply({ nonce: q.nonce, allowed: true, now, pending: links }))
+          // A final decision may spend time walking previous owners. Veto
+          // delivery if its authority changed while checking local facts.
+          local = this.#localVersion()
+          this.#unchanged(snapshot)
+          if (isFinalCheck(q.point)) {
+            const [subject] = q.subjects
+            requireThat(subject && q.subjects.length === 1, 'WRONG_SUBJECT')
+            const selected = key(subject)
+            const target = c.plan.targets.find(t => key(t) === selected)
+            requireThat(target, 'WRONG_SUBJECT')
+            const end = this.#decisionTime(epoch, saved)
+            checkWindow(c, [target], end, q.point === 'LOOKUP')
+            if (q.objectsExpireAt !== undefined) {
+              integer(q.objectsExpireAt)
+              requireThat(end < q.objectsExpireAt, 'EXPIRED_OBJECT')
+            }
+          }
         } catch (error) { failures.push(error) }
+        // Persist the newest valid sample even on refusal. SQLite write
+        // errors must escape the decision catch and roll back the host write.
+        if (this.#lastSample > initial) this.#saveTime(initial)
       })
     } catch (error) {
       if (failures.length) throw new AggregateError([...failures, error], 'DECISION_FAILED')
       throw error
     }
     if (failures.length) throw failures[0]
-    requireThat(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED')
+    requireThat(this.#localVersion() === local, 'EVIDENCE_CHANGED')
     this.#requireReady()
   }
 

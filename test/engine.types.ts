@@ -1,12 +1,16 @@
 import {
   Publisher, createPlan, approvalFor, type PlanInput, type Receipt,
-  type Media, type Options, type TargetView, type Sender, type Reply
+  type Media, type Options, type TargetView, type Sender, type Reply, type Challenge
 } from '@kongbu0621/media-publisher-core/engine'
 import { SimulatedHost, SimulatedPlatform } from '@kongbu0621/media-publisher-core/simulation'
 import type { Preview } from '@kongbu0621/media-publisher-core'
 declare const input: PlanInput
 declare const preview: Preview
 declare const media: Media
+declare const challenge: Challenge
+const deadline: number | undefined = challenge.objectsExpireAt
+// @ts-expect-error the exclusive deadline must be an integer timestamp
+challenge.objectsExpireAt = '100'
 const adapter = new SimulatedPlatform('test')
 const host = new SimulatedHost('test', adapter)
 const opts: Options = { directory: 'test', host, adapter, media }

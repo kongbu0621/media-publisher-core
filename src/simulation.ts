@@ -4,7 +4,7 @@ import { freeze, key, syncResult } from './contract.js'
 import type { PlannedTarget } from './contract.js'
 import { receipt, type Receipt } from './events.js'
 import { revision, type Adapter, type Delivery } from './execution.js'
-import type { Sender } from './host.js'
+import { bindReceiver, type Sender } from './host.js'
 import { all, check, directory, isolatedChange, one, SimulationStore } from './sqlite.js'
 export { SimulatedHost } from './host.js'
 export type { HostOptions } from './host.js'
@@ -36,6 +36,7 @@ export class SimulatedPlatform implements Adapter, Sender {
   constructor(path: string, options: Simulation = {}) {
     this.#options = options
     this.#store = new SimulationStore(directory(path), 'receiver', schema, options.initialize === true)
+    bindReceiver(this, this.#store)
   }
   close() { this.#store.close() }
   describe(t: PlannedTarget) { return revision(t) }

@@ -10,10 +10,10 @@ import {
   register, save, settle, stop, stored, verifyClaim, view
 } from './ledger.js'
 import type { Claim, ManualReport, Original, TargetState, TargetView } from './ledger.js'
-import { checkAdapter, checkEvidence, delivery, Lifetime, objectsValid } from './execution.js'
+import { checkAdapter, checkWindow, delivery, Lifetime, objectsValid } from './execution.js'
 import type { Adapter, Media } from './execution.js'
 import { observe, receipt } from './events.js'
-import type { Checkpoint, Host, Withdrawal } from './host.js'
+import { isFinalCheck, type Checkpoint, type Host, type Withdrawal } from './host.js'
 import { change, check, one, scopedChange, transaction } from './sqlite.js'
 
 export { createPlan, createPlan as plan, approvalFor, Refusal } from './contract.js'
@@ -121,7 +121,10 @@ export class Publisher {
   // Release both local transactions before calling the adapter. No await
   // between the final synchronous decision and the delivery.
   #decide<T>(term: string, point: Checkpoint, c: Command, selected: readonly PlannedTarget[],
-    work: (db: DatabaseSync, now: number) => T, committed?: (result: T) => void): T {
+    work: (db: DatabaseSync, now: number) => T, options: {
+      committed?: (result: T) => void
+      objects?: TargetState['objects']
+    } = {}): T {
     this.#open()
     this.#store.ready(term)
     const nonce = randomUUID()
@@ -130,19 +133,25 @@ export class Publisher {
     let result: T
     this.#deciding = true
     try {
-      // Finish local attestations before asking the host. They can reveal
-      // changed identity or trigger revocation, even on the last check.
-      for (const target of selected) checkAdapter(this.#adapter, target)
-      const returned: unknown = this.#host.decide(freeze({ nonce, point, command: c, subjects }), reply => {
+      // The initial attestation can trigger a revocation before the host
+      // takes its writer. Sample again on the side closest to the effect.
+      const attest = () => { for (const target of selected) checkAdapter(this.#adapter, target) }
+      const final = isFinalCheck(point)
+      attest()
+      const { committed, objects } = options
+      const deadlines = objects?.length
+        ? { objectsExpireAt: objects.reduce((end, o) => Math.min(end, o.expiresAt), Number.MAX_SAFE_INTEGER) }
+        : {}
+      const returned: unknown = this.#host.decide(freeze({ nonce, point, command: c, subjects, ...deadlines }), reply => {
         requireThat(open && ++replies === 1, 'INVALID_REPLY')
         requireThat(reply?.nonce === nonce && reply.allowed === true, 'DENIED')
         const now = reply.now
         integer(now)
-        requireThat(now >= c.approval.startsAt && now < c.approval.expiresAt, 'EXPIRED_APPROVAL')
-        for (const target of selected) checkEvidence(target, now, point === 'LOOKUP')
+        checkWindow(c, selected, now, point === 'LOOKUP')
         this.#store.ready(term)
         const links = reply.pending
         const pending = links === undefined ? undefined : copy(links)
+        if (!final) attest()
         result = this.#store.write(db => {
           checkPending(db, subjects, pending)
           return work(db, now)
@@ -150,6 +159,9 @@ export class Publisher {
         // A host reply can fail after our own transaction has committed.
         // Keep the live owner for settlement even on that exit path.
         committed?.(result)
+        // A queue scan and a full ownership walk can outlive the initial
+        // local identity sample. Stay inside the host decision for this check.
+        if (final) attest()
         complete = true
       })
       syncResult(returned, 'NO_REPLY')
@@ -329,8 +341,9 @@ export class Publisher {
       } else {
         const bytes = await life.material(this.#media, target, target.steps[t.operations.length]!)
         life.signal.throwIfAborted()
-        const token = this.#decide(term, manual ? 'HANDOFF' : 'CLAIM', c, [target], (db, now) =>
-          claim(db, current(db, now), version, term, manual), v => { life.claim = v; life.operationId = v.op })
+        const token = this.#decide(term, manual ? 'HANDOFF' : 'CLAIM', c, [target],
+          (db, now) => claim(db, current(db, now), version, term, manual),
+          { committed: v => { life.claim = v; life.operationId = v.op } })
         if (!manual) {
           await this.#checkpoint?.('INTENT', targetId)
           life.signal.throwIfAborted()
@@ -342,7 +355,7 @@ export class Publisher {
           const record = current(db, now)
           verifyClaim(db, record, token, manual, !manual)
           return delivery(record, token.op)
-        })
+        }, { objects: t.objects })
         pending = manual ? this.#adapter.handoff(d, bytes, life.signal) :
           this.#adapter.perform(d, bytes, life.signal)
       }

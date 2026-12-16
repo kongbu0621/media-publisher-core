@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { ResourceScope } from '@kongbu0621/async-resource-scope'
 import { digest, evaluate } from '@kongbu0621/media-platform-specs'
 import { content, freeze, requireThat, syncResult } from './contract.js'
-import type { Action, FileRef, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
+import type { Action, Command, FileRef, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
 import type { Claim, Original } from './ledger.js'
 
 export interface Reader {
@@ -35,7 +35,11 @@ export function checkAdapter(adapter: Adapter, t: PlannedTarget) {
   requireThat(syncResult(adapter.describe(t)) === revision(t) &&
     syncResult(adapter.checkIdentity(t)) === t.stableAccountId, 'ADAPTER_CHANGED')
 }
-export function checkEvidence(t: PlannedTarget, now: number, query: boolean) {
+export function checkWindow(c: Command, selected: readonly PlannedTarget[], now: number, query: boolean) {
+  requireThat(now >= c.approval.startsAt && now < c.approval.expiresAt, 'EXPIRED_APPROVAL')
+  for (const target of selected) checkEvidence(target, now, query)
+}
+function checkEvidence(t: PlannedTarget, now: number, query: boolean) {
   if (query) {
     const { profile, fields, capabilities } = t.input
     const d = evaluate(profile, {}, fields, { ...capabilities, requested: ['QUERY'] }, now)

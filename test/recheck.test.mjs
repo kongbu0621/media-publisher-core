@@ -95,7 +95,9 @@ for (const mode of ['DIRECT', 'MANUAL', 'LOOKUP']) {
     const [a] = register(data)
     if (mode === 'LOOKUP') await assert.rejects(p.run(a.targetId, 0), /RESPONSE_LOST/)
     let checks = 0, lookups = 0
-    const last = manual ? 2 : mode === 'LOOKUP' ? 1 : 3
+    // Trigger at the first identity check of the final decision, after
+    // both samples of each preceding claim and permit.
+    const last = manual ? 3 : mode === 'LOOKUP' ? 1 : 5
     adapter.checkIdentity = target => {
       if (++checks === last) {
         try { host.revoke('demo', a) }
