@@ -6,7 +6,7 @@ import type { CleanupReport } from '@kongbu0621/async-resource-scope'
 import { command, copy, exact, freeze, id, integer, key, requireThat, syncResult } from './contract.js'
 import type { Approval, Command, Plan, PlannedTarget, TargetKey } from './contract.js'
 import {
-  batch, canAttest, claim, expect, forget, issued, Ledger, original, owns, permit,
+  batch, canAttest, checkPending, claim, expect, forget, issued, Ledger, original, owns, permit,
   register, save, settle, stop, stored, verifyClaim, view
 } from './ledger.js'
 import type { Claim, ManualReport, Original, TargetState, TargetView } from './ledger.js'
@@ -141,7 +141,12 @@ export class Publisher {
         requireThat(now >= c.approval.startsAt && now < c.approval.expiresAt, 'EXPIRED_APPROVAL')
         for (const target of selected) checkEvidence(target, now, point === 'LOOKUP')
         this.#store.ready(term)
-        result = this.#store.write(db => work(db, now))
+        const links = reply.pending
+        const pending = links === undefined ? undefined : copy(links)
+        result = this.#store.write(db => {
+          checkPending(db, subjects, pending)
+          return work(db, now)
+        })
         // A host reply can fail after our own transaction has committed.
         // Keep the live owner for settlement even on that exit path.
         committed?.(result)
@@ -283,11 +288,15 @@ export class Publisher {
               change(db, 'INSERT INTO cleanup VALUES(?,?,?)', targetId, life.operationId, failure.resource)
           })
         } catch (error) { errors.push(error) }
-        if (errors.length) errors.push(...cleanup.map(f => f.error))
       }
+      if (!errors.length) {
+        try { return { target: view(this.#store.db, this.#load(targetId)), cleanup } }
+        catch (error) { errors.push(error) }
+      }
+      // A failed final read also prevents returning the cleanup report.
+      errors.push(...cleanup.map(f => f.error))
       if (errors.length > 1) throw new AggregateError(errors, 'EXECUTION_FAILED')
-      if (errors.length) throw errors[0]
-      return { target: view(this.#store.db, this.#load(targetId)), cleanup }
+      throw errors[0]
     } finally {
       this.#active.delete(targetId)
       life.finished.resolve()

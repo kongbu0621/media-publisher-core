@@ -10,6 +10,8 @@
 | `@kongbu0621/media-publisher-core/engine` | `createPlan`、`approvalFor`、`Publisher`、`inspect`。正式计划须经可信宿主批准 |
 | `@kongbu0621/media-publisher-core/simulation` | 本地模拟宿主和平台，独立记录每次接收，可控丢响应和迟到证据 |
 
+遇到未匹配回执，宿主检查回执声明的账号，引擎另查目标号和动作号各自的归属。涉及的账号暂停新动作，原件留待核对。进度写入失败后，即使队列已空，也要先完成 `recover()`。详见[接口约定](docs/API.md)和[故障验收](docs/ACCEPTANCE.md)。
+
 ## 运行
 
 使用 Node.js 24 和 npm。将下列两个同级依赖放在本仓的相邻同名目录，在各自目录先运行 `npm ci` 和 `npm run build`。精确版本与验证基线如下。

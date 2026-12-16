@@ -93,6 +93,7 @@ export class SimulatedPlatform implements Adapter, Sender {
     if (event) this.#store.write(() =>
       isolatedChange(this.#db, 'UPDATE events SET pending=1 WHERE event=?', event))
   }
+  progress() { return this.#store.progress() }
   pending() {
     return all<EventRow>(this.#db, 'SELECT * FROM events WHERE pending=1 ORDER BY rowid').map(decode)
   }

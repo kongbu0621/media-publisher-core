@@ -51,7 +51,7 @@ try {
 | `reconcile(targetId, version?)` | 仅核对原动作，省略版本时读取当前版本。主动查询需有效授权、当前身份和查询能力。无许可的未知意图保留供人工核对 |
 | `close()` | 启动全部中断，等借用、清理和记账结束才释放单写权。重复调用共享一个 Promise。不能从自己的借用或清理任务等待本控制器关闭 |
 
-`run`、`beginHandoff`、`reconcile` 返回 `Promise<{target, cleanup}>`。平台结果看 `target`。清理错误单列，库内只记资源名，运行时报告保留原异常。执行失败会拒绝 Promise，同时出现多项错误时保留 `AggregateError.errors`。接收后丢回复可抛 `RESPONSE_LOST`，先查目标，禁止按异常重试外发。
+`run`、`beginHandoff`、`reconcile` 返回 `Promise<{target, cleanup}>`。平台结果看 `target`。清理错误单列，库内只记资源名，运行时报告保留原异常。执行失败会拒绝 Promise，同时出现多项错误时保留 `AggregateError.errors`。清理完成后若最终读回被拒，读回错误和清理原异常一并返回，已提交的发布事实保持不变。接收后丢回复可抛 `RESPONSE_LOST`，先查目标，禁止按异常重试外发。
 
 `next` 表示当前状态允许尝试的入口，每次仍要通过授权。`verified` 只统计无争议的可信发布。`effect` 为 `MATCH`、`MISMATCH` 或 `UNVERIFIED`，只有匹配才增加 `matched`。意外定时、范围不符和争议应提示核对。`stopped`、`stop`、`operations`、`observations`、`reports`、`cleanup` 分开读取，不能把停止解释成撤稿。
 
@@ -63,6 +63,8 @@ try {
 
 - `Host` 和 `Sender` 的方法均为本地同步操作，包括回执保管与确认。宿主核对尚未完成时不能获得执行任期。返回 Promise 或其他可等待对象时，同步入口报告 `ASYNC_PORT`，宿主裁决仍报告 `NO_REPLY`。错误的 `cause` 保留该 Promise，可检查其最终结果。修正端口并核对未完成的请求后再恢复。
 - `Host.access` 区分读、停止和本人报告。该同步回调不能重入控制器或启动关闭。`decide` 同步串行处理本次挑战与撤销，校验命令绑定、原批准连续性、当前时间和待处理证据，只允许在锁内回调一次并原样回显随机序号。返回值必须为 `undefined`。授权、证据及身份检查都只读本地事实，不在事务内等待网络。`withdrawals` 和 `confirmStop` 负责待办交接。
+- `Sender.progress?(): string` 同步返回非空提交标识，队列每次变更都须产生新标识，无法确认进度时抛错。省略此方法的可信发送方须自行保证裁决所用读取属于最新且一致的快照。内置模拟器在读取、写入裁决和交付之间核对标识。出现 `EVIDENCE_CHANGED` 时原操作可能已记账，但不得继续交付。先查回状态并同步。确认后上游仍有待处理事件时，本次同步报 `INCOMPLETE_SYNC`，重新完成 `recover()` 才能执行。
+- `Reply.pending?` 列出尚未解决的 `{ targetId, operationId }`。宿主先阻止回执声明的主体，再将所有待核对的编号交给引擎。省略该字段等同没有待查编号。引擎在本次写事务中分别核实两种编号的所属主体。任一路命中都拒绝并报告 `EVIDENCE_PENDING`。没有完整匹配的回执继续保留，不更新目标结果，也不能据此自动重发。
 - `Media.open(file, signal)` 返回本次借用独有的读取器。`read()` 提供完整字节，`close()` 释放。当前实现持有内存快照，每次上传分片也复核整个文件。读取和适配器必须响应中断或自行结束，忽略中断且永不完成的外部任务会阻碍关闭。
 - `Adapter.describe` 返回本地已核实的规则及能力摘要，格式见 `revision(target)`，`checkIdentity` 返回当前稳定账号。`perform` 必须只提交一次且禁用透明重试，`handoff` 只交材料，`lookup` 只核对。`Delivery` 含原动作、主体、获批步骤、对象及内容绑定。传入的字节仅属当前步骤，草稿和分步最终提交使用已核实对象。
 - 可信发送方独立保存事件，来源保留后才能逐条确认。`Host.synchronize` 核对来源进度，`inbox` 给出未决原件，`verify` 必须独立核实原始证据，`acknowledge` 只删除已经记账的准确事件。`Receipt/v1` 的必需字段见声明文件。`revision` 为空代表无可靠顺序，不能按本地到达时刻裁决冲突。

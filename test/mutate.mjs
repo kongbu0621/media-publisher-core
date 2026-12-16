@@ -26,7 +26,7 @@ const mutations = [
   ['events', 'ids.add(r.id)', 'ids.add(o.state.targetId)', 'storage', 'missing actions DIRECT'],
   ['host', '!this.#blocked.size && this.#synced', 'this.#synced', 'continuity', 'both writes fail'],
   ['host', 'now >= saved.last && now >= this.#lastSample', 'true', 'races', 'clocks at start'],
-  ['host', '!events.some(e => key(e) === key(t))', 'true', 'stress', 'same account'],
+  ['host', '!events.some(e => key(e) === key(t))', 'true', 'admission', 'no local IDs'],
   ['host', 'this.#current(q.nonce) === epoch', 'true', 'races', 'PERMITTED epoch'],
   ['simulation', 'this.#hit(d, e.eventId);', 'this.#hit(d, e.eventId); this.#hit(d, e.eventId);', 'engine', 'T15 T20'],
   ['simulation', 'd.operationId, d.targetId, key(d), d.action.step, event', 'randomUUID(), d.targetId, key(d), d.action.step, event', 'crash', 'SIGKILL at received'],
@@ -78,7 +78,23 @@ const mutations = [
   ['sqlite', 'stamp === tip.previous', 'this.#slot !== 1 || stamp === tip.previous', 'boundaries', 'stale single'],
   ['sqlite', "if (fresh && initialize)", "if (false)", 'boundaries', 'cannot recreate missing receiver'],
   ...['receiver', 'source', 'host'].map(role => ['sqlite', 'if (changes(db) !== before)',
-    "if (this.#slot !== '" + role + "' && changes(db) !== before)", 'boundaries', 'failed progress update retains'])
+    "if (this.#slot !== '" + role + "' && changes(db) !== before)", 'boundaries', 'failed progress update retains']),
+  ['engine', 'checkPending(db, subjects, pending);', 'void 0;', 'admission', 'registration receiver both'],
+  ['host', 'pending: links', 'pending: []', 'admission', 'registration source both'],
+  ['ledger', 'link.targetId, link.operationId)', "'unknown', link.operationId)", 'admission', 'registration host target'],
+  ['ledger', 'link.targetId, link.operationId)', "link.targetId, 'unknown')", 'admission', 'registration host operation'],
+  ['ledger', 'id(link.operationId);', 'void 0;', 'admission', 'malformed pending'],
+  ['host', 'const read = this.#sender.progress;', 'const read = undefined;', 'admission', 'async progress'],
+  ['host', '[stamp, this.#source.progress()]', '[stamp, null]', 'admission', 'warm recovery source'],
+  ['host', '!syncResult(this.#sender.pending()).length && !pending(this.#source.db).length', 'true',
+    'admission', 'no acknowledgment'],
+  ['host', "check(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED');", 'void 0;', 'admission', 'changing queue'],
+  ['host', "this.#requireReady();\n                    requireThat(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED');",
+    'this.#requireReady();', 'admission', 'unstable snapshot'],
+  ['host', "requireThat(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED');\n        this.#requireReady();",
+    'this.#requireReady();', 'admission', 'inside the decision fences DELIVER'],
+  ['host', 'return this.#host.snapshot(() => {', 'return (read => read())(() => {', 'admission', 'unverified withdrawal'],
+  ['engine', 'errors.push(...cleanup.map(f => f.error));', 'void 0;', 'admission', 'cleanup exceptions survive']
 ]
 const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
 try {

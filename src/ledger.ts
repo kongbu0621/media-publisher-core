@@ -385,6 +385,29 @@ function verifyReuse(db: DatabaseSync, o: Original) {
   requireThat(reuse.every(ref => proven.has(digest(ref))), 'INVALID_REUSE')
 }
 
+// Check the two links independently. A crossed receipt may name the
+// right action but another account, or only one of its two IDs may match.
+// The caller checks the declared subject separately in the host decision.
+export function checkPending(db: DatabaseSync, selected: readonly TargetKey[],
+  links: readonly Pick<Receipt, 'targetId' | 'operationId'>[] = []) {
+  requireThat(Array.isArray(links), 'INVALID_REPLY')
+  if (!links.length) return
+  const subjects = new Set(selected.map(key))
+  for (const link of links) {
+    requireThat(link && typeof link === 'object', 'INVALID_REPLY')
+    id(link.targetId)
+    id(link.operationId)
+    const rows = all<{ subject: string; body: string }>(db,
+      `SELECT subject,body FROM targets WHERE id=?
+       UNION ALL SELECT t.subject,t.body FROM actions a LEFT JOIN targets t ON t.id=a.id WHERE a.op=?`,
+      link.targetId, link.operationId)
+    for (const row of rows) {
+      check(row.subject && row.subject === key(JSON.parse(row.body)), 'UNRESOLVED_EVIDENCE')
+      requireThat(!subjects.has(row.subject), 'EVIDENCE_PENDING')
+    }
+  }
+}
+
 export function owns(db: DatabaseSync, o: Original) {
   const t = o.state
   verifyReuse(db, o)

@@ -124,6 +124,11 @@ export class Continuity {
     }
     return tip.current
   }
+  snapshot<T>(db: DatabaseSync, read: (stamp: string) => T): T {
+    // Align even empty reads. An acknowledgment can commit before its
+    // witness fails. Inspect the queue in that same SQLite snapshot.
+    return transaction(db, () => read(this.#align(db)), true)
+  }
   write<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T): T {
     let next = ''
     const result = transaction(db, () => {
@@ -174,6 +179,8 @@ export class SimulationStore {
       this.#progress = new Continuity(dir, this.db, initial, fresh, role)
     } catch (error) { this.db.close(); throw error }
   }
+  snapshot<T>(read: (stamp: string) => T) { return this.#progress.snapshot(this.db, read) }
+  progress() { return this.snapshot(stamp => stamp) }
   write<T>(fn: () => T) { return this.#progress.write(this.db, fn) }
   close() {
     try { this.#progress.close() } finally { this.db.close() }

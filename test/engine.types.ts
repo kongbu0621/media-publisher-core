@@ -1,6 +1,6 @@
 import {
   Publisher, createPlan, approvalFor, type PlanInput, type Receipt,
-  type Media, type Options, type TargetView
+  type Media, type Options, type TargetView, type Sender, type Reply
 } from '@kongbu0621/media-publisher-core/engine'
 import { SimulatedHost, SimulatedPlatform } from '@kongbu0621/media-publisher-core/simulation'
 import type { Preview } from '@kongbu0621/media-publisher-core'
@@ -26,3 +26,10 @@ p.observe(r)
 void p.run(t.targetId)
 // @ts-expect-error a trusted host must be supplied
 new Publisher({ directory: 'test', adapter, media })
+const sender: Sender = adapter
+const reply: Reply = { nonce: 'n', allowed: true, now: 10 }
+reply.pending = [{ targetId: r.targetId, operationId: r.operationId }]
+// @ts-expect-error an unresolved link needs both IDs
+reply.pending = [{ targetId: r.targetId }]
+// @ts-expect-error a progress read is synchronous
+sender.progress = async () => 'stamp'

@@ -6,7 +6,7 @@ import { digest } from '@kongbu0621/media-platform-specs'
 import { command, freeze, id, integer, key, requireThat, syncResult, verifyCommand } from './contract.js'
 import type { Approval, Command, Plan, TargetKey } from './contract.js'
 import { receipt, type Receipt } from './events.js'
-import { all, check, directory, isolatedChange, one, scopedChange, SimulationStore, transaction } from './sqlite.js'
+import { all, check, directory, isolatedChange, one, scopedChange, SimulationStore } from './sqlite.js'
 
 export type Checkpoint = 'REGISTER' | 'CLAIM' | 'PERMIT' | 'DELIVER' | 'HANDOFF' | 'DISPLAY' | 'LOOKUP'
 export interface Challenge {
@@ -15,7 +15,13 @@ export interface Challenge {
   command: Command
   subjects: readonly TargetKey[]
 }
-export interface Reply { nonce: string; allowed: boolean; now: number }
+export interface Reply {
+  nonce: string
+  allowed: boolean
+  now: number
+  /** Unresolved links, for correlation against the controller's own ledger. */
+  pending?: readonly Pick<Receipt, 'targetId' | 'operationId'>[]
+}
 export interface Withdrawal { command: Command; subject: TargetKey }
 
 /** Trusted local host. The callback runs synchronously under the host's
@@ -33,6 +39,9 @@ export interface Host {
 }
 
 export interface Sender {
+  /** Stable commit identity across pending() and verify(). If absent the
+   * sender must itself guarantee an atomic, current snapshot. */
+  progress?(): string
   pending(): Receipt[]
   verify(event: Receipt): boolean
   acknowledge(event: Receipt): void
@@ -231,7 +240,7 @@ export class SimulatedHost implements Host {
   }
   withdraw(c: Command, subject: TargetKey) { this.#revoke(c, subject, true) }
   withdrawals() {
-    return transaction(this.#db, () => {
+    return this.#host.snapshot(() => {
       // The two queues must agree. Looking only at pending revocations
       // would miss a deleted stop. Completed grants need no plan replay.
       const requests = 'SELECT DISTINCT request FROM revoked WHERE pending=1' +
@@ -244,7 +253,7 @@ export class SimulatedHost implements Host {
           return freeze({ command: c, subject: { platform: t.platform, stableAccountId: t.stableAccountId } })
         })
       })
-    }, true)
+    })
   }
   confirmStop(w: Withdrawal) {
     this.#host.write(() => {
@@ -261,10 +270,18 @@ export class SimulatedHost implements Host {
     requireThat(!this.#blocked.size && this.#synced && !one(this.#source.db, 'SELECT 1 FROM pauses'), 'HOST_PAUSED')
   }
 
+  #evidenceVersion() {
+    const read = this.#sender.progress
+    const stamp = read === undefined ? null : syncResult(read.call(this.#sender))
+    if (read !== undefined) id(stamp)
+    return JSON.stringify([stamp, this.#source.progress()])
+  }
+
   decide(q: Challenge, apply: (reply: Reply) => void) {
     // An expired decision still advances the high-water mark. A refusal
     // must not roll back the host clock and resurrect the same approval.
     const failures: unknown[] = []
+    let snapshot: string | undefined
     try {
       this.#host.write(() => {
         const { c, epoch } = grant(this.#db, q.command.requestId)
@@ -280,6 +297,7 @@ export class SimulatedHost implements Host {
         // A refusal or unavailable evidence source must not forget a valid
         // clock sample and allow an expired sibling to run after rollback.
         try {
+          snapshot = this.#evidenceVersion()
           const events = [...syncResult(this.#sender.pending()), ...pending(this.#source.db), ...syncResult(this.inbox())]
           for (const event of events) check(syncResult(this.#sender.verify(event)) === true, 'UNVERIFIED_SOURCE')
           const revoked = checkedRevocations(this.#db, c)
@@ -288,7 +306,11 @@ export class SimulatedHost implements Host {
             requireThat(!events.some(e => key(e) === key(t)), 'EVIDENCE_PENDING')
           }
           this.#requireReady()
-          syncResult(apply({ nonce: q.nonce, allowed: true, now }))
+          requireThat(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED')
+          // The host knows the declared subject. Only the ledger can
+          // establish which subject owns each target or operation ID.
+          const links = events.map(({ targetId, operationId }) => ({ targetId, operationId }))
+          syncResult(apply({ nonce: q.nonce, allowed: true, now, pending: links }))
         } catch (error) { failures.push(error) }
       })
     } catch (error) {
@@ -296,11 +318,14 @@ export class SimulatedHost implements Host {
       throw error
     }
     if (failures.length) throw failures[0]
+    requireThat(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED')
     this.#requireReady()
   }
 
   synchronize() {
     this.#synced = false
+    this.#host.progress()
+    this.#evidenceVersion()
     for (const raw of syncResult(this.#sender.pending())) {
       const e = receipt(raw)
       check(syncResult(this.#sender.verify(e)) === true, 'UNVERIFIED_SOURCE')
@@ -314,7 +339,11 @@ export class SimulatedHost implements Host {
       syncResult(this.#options.checkpoint?.('STAGED'))
       handover(this.#host, e, () => remove(this.#source, e))
     }
+    const snapshot = this.#evidenceVersion()
     for (const e of syncResult(this.inbox())) check(syncResult(this.verify(e)) === true, 'UNVERIFIED_INBOX')
+    check(!syncResult(this.#sender.pending()).length && !pending(this.#source.db).length, 'INCOMPLETE_SYNC')
+    check(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED')
+    this.#host.progress()
     this.#synced = true
   }
   inbox() { return pending(this.#db) }
