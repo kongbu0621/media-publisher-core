@@ -37,7 +37,7 @@ const mutations = [
   ['ledger', 'one(this.db, identity)?.id === storedId', 'true', 'recheck', 'mismatched ledger'],
   ['ledger', '&& live(db, holder)', '', 'recheck', 'actual holder token'],
   ['ledger', 'verifyObservation(db, op.latest);', '', 'recheck', 'wrong latest observation|inherited objects at claim'],
-  ['ledger', 'if (!reuse?.length)', 'if (true)', 'recheck', 'inherited objects at dispatch'],
+  ['ledger', 'while (child.target.input.previous)', 'while (false)', 'recheck', 'inherited objects at dispatch'],
   ['engine', 'committed?.(result);', '', 'recheck', 'lost host reply'],
   ['host', 'this.#blocked.delete(digest([c.payloadDigest, k, false]));', 'void 0;', 'continuity', 'failed pause retains'],
   ['host', "!one(this.#source.db, 'SELECT 1 FROM pauses')", 'true', 'storage', 'restart ack DIRECT'],
@@ -94,7 +94,20 @@ const mutations = [
   ['host', "requireThat(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED');\n        this.#requireReady();",
     'this.#requireReady();', 'admission', 'inside the decision fences DELIVER'],
   ['host', 'return this.#host.snapshot(() => {', 'return (read => read())(() => {', 'admission', 'unverified withdrawal'],
-  ['engine', 'errors.push(...cleanup.map(f => f.error));', 'void 0;', 'admission', 'cleanup exceptions survive']
+  ['engine', 'errors.push(...cleanup.map(f => f.error));', 'void 0;', 'admission', 'cleanup exceptions survive'],
+  ['ledger', 'while (child.target.input.previous)', 'while (child.target.input.previous?.reuse.length)',
+    'lineage', 'missing grandparent decisions at claim DIRECT'],
+  ['ledger', 'child = parent;', 'break;', 'lineage', 'missing grandparent outcomes at claim MANUAL'],
+  ['ledger', 'checkGuard(db, o);\n    verifyLineage(db, o);', 'checkGuard(db, o);', 'lineage', 'lose release evidence at INTENT'],
+  ['ledger', 'owns(db, o);\n    requireThat(!t.stopped && c.id', 'checkGuard(db, o);\n    requireThat(!t.stopped && c.id',
+    'lineage', 'lose release evidence at PERMITTED|lose release evidence at HANDOFF'],
+  ['ledger', 'releaseAt(db, parent.state, prior.version)', 'parent.state', 'lineage', 'after newer corroboration receipt'],
+  ['ledger', 'if (version === t.version)', 'if (version <= t.version)', 'lineage', 'after newer corroboration outcome'],
+  ['ledger', 'WHERE id=? AND version=? AND seal=?', 'WHERE id=? AND version=? AND ? IS NOT NULL',
+    'lineage', 'after newer corroboration seal'],
+  ['ledger', 'fact.event === null ? null', 'fact.event === null ? op.latest', 'lineage', 'local non-delivery'],
+  ['ledger', 'let child = tip;', 'if (tip.state.stopped || tip.state.version === 0) return; let child = tip;',
+    'lineage', 'broken earlier release']
 ]
 const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
 try {

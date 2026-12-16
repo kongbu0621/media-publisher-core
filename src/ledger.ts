@@ -4,7 +4,7 @@ import { closeSync, existsSync, openSync, realpathSync, statSync } from 'node:fs
 import { join } from 'node:path'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { freeze, id, integer, key, Refusal, requireThat, verifyCommand } from './contract.js'
-import type { Action, Command, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
+import type { Action, Command, Continuation, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
 import type { Receipt } from './events.js'
 import { all, chainSchema, change, check, Continuity, database, directory, one, scopedChange, transaction } from './sqlite.js'
 
@@ -365,24 +365,59 @@ export function save(db: DatabaseSync, t: TargetState) {
   change(db, 'INSERT INTO history VALUES(?,?,?)', t.targetId, t.version, digest(t))
   check(digest(original(db, t.targetId).state) === digest(t), 'INCOMPLETE_UPDATE')
 }
-function verifyReuse(db: DatabaseSync, o: Original) {
-  const reuse = o.target.input.previous?.reuse
-  if (!reuse?.length) return
-  // A continuation can inherit objects across several generations. Verify
-  // the actual producer of each object, not just the last holder's copy.
-  const producers = new Set(reuse.map(ref => ref.targetId))
-  const proven = new Set<string>()
-  for (const id of producers) {
-    const source = original(db, id)
-    const state = source.state
-    requireThat(state.stopped && !state.disputed && key(state) === key(o.state) &&
-      asset(source) === asset(o), 'INVALID_REUSE')
-    for (const op of state.operations) {
-      if (op.permit && op.latest?.object && (op.status === 'UPLOADED' || op.status === 'DRAFTED'))
-        proven.add(digest(op.latest.object))
-    }
+// A stopped predecessor may acquire a newer receipt without invalidating
+// its transfer. Only the last outcome can advance after a valid release.
+// Rebuild that one field group and compare the complete historical seal.
+function releaseAt(db: DatabaseSync, t: TargetState, version: number) {
+  check(t.stop && t.stop.version <= version && version <= t.version, 'TRANSFER_MISMATCH')
+  if (version === t.version) return t // original() has checked the tip
+  const op = issued(t)
+  check(op && op.claimed < version, 'TRANSFER_MISMATCH')
+  const fact = one<{ status: Status; event: string | null }>(db,
+    'SELECT status,event FROM outcomes WHERE id=? AND op=? AND version<=? ORDER BY version DESC LIMIT 1',
+    t.targetId, op.operationId, version)
+  check(fact, 'TRANSFER_MISMATCH')
+  const latest = fact.event === null ? null :
+    observations(db, t.targetId, op.operationId).find(e => e.eventId === fact.event)
+  check(latest !== undefined, 'MISSING_OBSERVATION')
+  const past = { ...t, version, state: fact.status,
+    operations: t.operations.with(-1, { ...op, status: fact.status, latest }) }
+  check(one(db, 'SELECT 1 FROM history WHERE id=? AND version=? AND seal=?',
+    t.targetId, version, digest(past)), 'TRANSFER_MISMATCH')
+  return past
+}
+
+function transferable(old: Original, target: PlannedTarget, video: string, prior: Continuation) {
+  const t = old.state
+  // A new cover can replace an already uploaded one. Never reuse it
+  // for the new bytes, drop an existing draft, or restart the video.
+  const replaced = target.files[1] && old.target.files[1] &&
+    target.files[1].sha256 !== old.target.files[1].sha256
+  const reusable = replaced ? t.objects.filter(obj => obj.action.slot !== 2) : t.objects
+  requireThat(t.stopped && key(t) === key(target) && !t.disputed && video === asset(old) &&
+    ['CANCELLED', 'NOT_SENT', 'REJECTED', 'UPLOADED', 'DRAFTED'].includes(t.state) &&
+    !t.operations.some(op => op.action.step === 'HANDOFF') &&
+    (!t.objects.length || digest(target.input.profile.selector) === digest(old.target.input.profile.selector)) &&
+    digest(reusable) === digest(prior.reuse), 'TRANSFER_BLOCKED')
+}
+
+// Each edge must be justified even if the successor inherited no objects.
+// original() checks the producer's permits, observations and exact object
+// list. Checking the list at each transfer carries that proof to the tip.
+function verifyLineage(db: DatabaseSync, tip: Original) {
+  const seen = new Set([tip.state.targetId])
+  let child = tip
+  while (child.target.input.previous) {
+    const prior = child.target.input.previous
+    check(!seen.has(prior.targetId), 'TRANSFER_MISMATCH')
+    seen.add(prior.targetId)
+    const parent = original(db, prior.targetId)
+    transferable(parent, child.target, asset(child), prior)
+    const released = releaseAt(db, parent.state, prior.version)
+    if (released !== parent.state)
+      transferable({ ...parent, state: released }, child.target, asset(child), prior)
+    child = parent
   }
-  requireThat(reuse.every(ref => proven.has(digest(ref))), 'INVALID_REUSE')
 }
 
 // Check the two links independently. A crossed receipt may name the
@@ -408,9 +443,10 @@ export function checkPending(db: DatabaseSync, selected: readonly TargetKey[],
   }
 }
 
-export function owns(db: DatabaseSync, o: Original) {
+// A read-only preflight may reject obvious conflicts before borrowing media.
+// Only the transactional path below can authorize an action.
+export function checkGuard(db: DatabaseSync, o: Original) {
   const t = o.state
-  verifyReuse(db, o)
   requireThat(!one(db, `SELECT 1 FROM observations e JOIN targets t ON e.id=t.id
     WHERE t.subject=? AND t.asset=? AND json_extract(e.body,'$.status')='PUBLISHED'`, key(t), asset(o)) &&
     !t.disputed &&
@@ -420,6 +456,10 @@ export function owns(db: DatabaseSync, o: Original) {
     !one(db, 'SELECT 1 FROM targets WHERE prior=?', t.targetId) &&
     !one(db, `SELECT 1 FROM targets WHERE subject=? AND asset=? AND
        (json_extract(body,'$.disputed') OR state='PUBLISHED')`, key(t), asset(o)), 'WORK_PROTECTED')
+}
+function owns(db: DatabaseSync, o: Original) {
+  checkGuard(db, o)
+  verifyLineage(db, o)
 }
 export function live(db: DatabaseSync, c: Claim): boolean {
   return !!one(db, 'SELECT 1 FROM live WHERE id=? AND op=? AND version=? AND term=? AND token=?',
@@ -440,16 +480,7 @@ function transfer(db: DatabaseSync, target: PlannedTarget, video: string): strin
   const t = old.state
   expect(t, prior.version)
   owns(db, old)
-  // A new cover can replace an already uploaded one. Never reuse it
-  // for the new bytes, drop an existing draft, or restart the video.
-  const replaced = target.files[1] && old.target.files[1] &&
-    target.files[1].sha256 !== old.target.files[1].sha256
-  const reusable = replaced ? t.objects.filter(obj => obj.action.slot !== 2) : t.objects
-  requireThat(t.stopped && key(t) === key(target) && video === asset(old) &&
-    ['CANCELLED', 'NOT_SENT', 'REJECTED', 'UPLOADED', 'DRAFTED'].includes(t.state) &&
-    !t.operations.some(op => op.action.step === 'HANDOFF') &&
-    (!t.objects.length || digest(target.input.profile.selector) === digest(old.target.input.profile.selector)) &&
-    digest(reusable) === digest(prior.reuse), 'TRANSFER_BLOCKED')
+  transferable(old, target, video, prior)
   return prior.targetId
 }
 
@@ -486,7 +517,7 @@ export function register(db: DatabaseSync, c: Command, withdrawn: boolean): Reco
     all(db, 'SELECT id FROM targets WHERE request=?', request).length === ids.length, 'INCOMPLETE_BATCH')
   for (const t of initial) {
     const o = original(db, t.targetId, saved)
-    verifyReuse(db, o)
+    verifyLineage(db, o)
     check(digest(o.state) === digest(t) && one(db,
       'SELECT 1 FROM guards WHERE subject=? AND asset=? AND owner=?', key(t), video, t.targetId), 'INCOMPLETE_BATCH')
   }

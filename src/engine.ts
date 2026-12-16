@@ -6,7 +6,7 @@ import type { CleanupReport } from '@kongbu0621/async-resource-scope'
 import { command, copy, exact, freeze, id, integer, key, requireThat, syncResult } from './contract.js'
 import type { Approval, Command, Plan, PlannedTarget, TargetKey } from './contract.js'
 import {
-  batch, canAttest, checkPending, claim, expect, forget, issued, Ledger, original, owns, permit,
+  batch, canAttest, checkGuard, checkPending, claim, expect, forget, issued, Ledger, original, permit,
   register, save, settle, stop, stored, verifyClaim, view
 } from './ledger.js'
 import type { Claim, ManualReport, Original, TargetState, TargetView } from './ledger.js'
@@ -266,7 +266,7 @@ export class Publisher {
     const o = this.#load(targetId)
     expect(o.state, expected)
     requireThat(view(this.#store.db, o).next === mode, 'NOT_RUNNABLE')
-    if (mode !== 'VERIFY_ONLY') owns(this.#store.db, o)
+    if (mode !== 'VERIFY_ONLY') checkGuard(this.#store.db, o)
     const life = new Lifetime()
     this.#active.set(targetId, life)
     const errors: unknown[] = []
