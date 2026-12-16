@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
-import { command, freeze, id, integer, key, requireThat } from './contract.js'
+import { command, freeze, id, integer, key, requireThat, verifyCommand } from './contract.js'
 import type { Approval, Command, Plan, TargetKey } from './contract.js'
 import { receipt, type Receipt } from './events.js'
 import { all, change, check, database, directory, one, transaction } from './sqlite.js'
@@ -37,6 +39,7 @@ export interface Sender {
 }
 
 const queue = `CREATE TABLE inbox(event TEXT PRIMARY KEY, data TEXT NOT NULL, seal TEXT NOT NULL) STRICT`
+const source = queue + '; CREATE TABLE pauses(identity TEXT PRIMARY KEY) STRICT'
 const schema = queue + `;
 CREATE TABLE grants(request TEXT PRIMARY KEY, approval TEXT NOT NULL UNIQUE,
  data TEXT NOT NULL, binding TEXT NOT NULL, epoch TEXT NOT NULL) STRICT;
@@ -52,6 +55,7 @@ function grant(db: DatabaseSync, request: string) {
   const c = JSON.parse(row.data) as Command
   check(c.requestId === request && c.approval.approvalId === row.approval &&
     digest([c, row.epoch]) === row.binding, 'GRANT_MISMATCH')
+  verifyCommand(db, row.binding, c)
   return { c, epoch: row.epoch }
 }
 function pending(db: DatabaseSync) {
@@ -103,8 +107,9 @@ export class SimulatedHost implements Host {
     const dir = directory(path)
     this.#sender = sender
     this.#options = options
+    check(existsSync(join(dir, 'host.sqlite')) === existsSync(join(dir, 'source.sqlite')), 'MISSING_STORE')
     this.#db = database(dir, 'host.sqlite', schema, options.initialize === true)
-    try { this.#source = database(dir, 'source.sqlite', queue, options.initialize === true) }
+    try { this.#source = database(dir, 'source.sqlite', source, options.initialize === true, 2) }
     catch (e) { this.#db.close(); throw e }
   }
   close() { try { this.#source.close() } finally { this.#db.close() } }
@@ -136,17 +141,38 @@ export class SimulatedHost implements Host {
       requireThat(saved.payloadDigest === c.payloadDigest, 'ID_CONFLICT')
     }
     verify()
+    // Make the pause visible to other workers before contending for
+    // the host writer. A failed handover also keeps a local fallback.
     this.#blocked.add(identity)
-    transaction(this.#db, () => {
-      verify()
-      change(this.#db, `INSERT INTO revoked VALUES(?,?,?) ON CONFLICT(request,subject)
-        DO UPDATE SET pending=max(pending,excluded.pending)`, c.requestId, k, Number(withdraw))
-      const row = one<{ pending: number }>(this.#db, 'SELECT pending FROM revoked WHERE request=? AND subject=?', c.requestId, k)
-      check(row && (!withdraw || row.pending === 1), 'REVOCATION_NOT_SAVED')
+    const failures: unknown[] = []
+    try {
+      transaction(this.#source, () => {
+        this.#source.prepare('INSERT OR IGNORE INTO pauses VALUES(?)').run(identity)
+        check(one(this.#source, 'SELECT 1 FROM pauses WHERE identity=?', identity), 'PAUSE_NOT_SAVED')
+      })
+      this.#blocked.delete(identity)
+    } catch (error) { failures.push(error) }
+    // A full staging store must not discard a revocation the host can
+    // still save. Preserve each failed write for explicit retry.
+    try {
+      transaction(this.#db, () => {
+        verify()
+        change(this.#db, `INSERT INTO revoked VALUES(?,?,?) ON CONFLICT(request,subject)
+          DO UPDATE SET pending=max(pending,excluded.pending)`, c.requestId, k, Number(withdraw))
+        const row = one<{ pending: number }>(this.#db, 'SELECT pending FROM revoked WHERE request=? AND subject=?', c.requestId, k)
+        check(row && (!withdraw || row.pending === 1), 'REVOCATION_NOT_SAVED')
+      })
+    } catch (error) {
+      if (failures.length) throw new AggregateError([...failures, error], 'REVOCATION_FAILED')
+      throw error
+    }
+    if (failures.length) throw failures[0]
+    // Only a completed withdrawal also satisfies a plain revocation.
+    const plain = digest([c.payloadDigest, k, false])
+    transaction(this.#source, () => {
+      this.#source.prepare('DELETE FROM pauses WHERE identity IN (?,?)').run(identity, plain)
+      check(!one(this.#source, 'SELECT 1 FROM pauses WHERE identity IN (?,?)', identity, plain), 'PAUSE_NOT_CLEARED')
     })
-    // Withdrawal persists both revocation and the pending stop. A plain
-    // revocation cannot clear an outstanding request to stop the engine.
-    this.#blocked.delete(identity)
     if (withdraw) this.#blocked.delete(digest([c.payloadDigest, k, false]))
   }
   revoke(requestId: string, subject: TargetKey) {
@@ -171,7 +197,7 @@ export class SimulatedHost implements Host {
   }
 
   #requireReady() {
-    requireThat(!this.#blocked.size && this.#synced, 'HOST_PAUSED')
+    requireThat(!this.#blocked.size && this.#synced && !one(this.#source, 'SELECT 1 FROM pauses'), 'HOST_PAUSED')
   }
 
   decide(q: Challenge, apply: (reply: Reply) => void) {

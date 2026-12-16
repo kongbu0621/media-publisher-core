@@ -24,7 +24,7 @@ const mutations = [
   ['events', 'e.revision < old.revision', 'false', 'engine', 'T08 T14'],
   ['events', 'if (others.length ||', 'if (false ||', 'engine', 'T24 one work'],
   ['events', 'ids.add(r.id)', 'ids.add(o.state.targetId)', 'storage', 'missing actions DIRECT'],
-  ['host', '!this.#blocked.size && this.#synced', 'this.#synced', 'storage', 'restart ack DIRECT'],
+  ['host', '!this.#blocked.size && this.#synced', 'this.#synced', 'continuity', 'both writes fail'],
   ['host', 'now >= saved.last', 'true', 'races', 'clocks at start'],
   ['host', '!events.some(e => key(e) === key(t))', 'true', 'stress', 'same account'],
   ['host', 'this.#current(q.nonce) === epoch', 'true', 'races', 'PERMITTED epoch'],
@@ -39,7 +39,21 @@ const mutations = [
   ['ledger', 'verifyObservation(db, op.latest);', '', 'recheck', 'wrong latest observation|inherited objects at claim'],
   ['ledger', 'if (!reuse?.length)', 'if (true)', 'recheck', 'inherited objects at dispatch'],
   ['engine', 'committed?.(result);', '', 'recheck', 'lost host reply'],
-  ['host', 'this.#blocked.delete(digest([c.payloadDigest, k, false]));', 'void 0;', 'recheck', 'settles the same failed']
+  ['host', 'this.#blocked.delete(digest([c.payloadDigest, k, false]));', 'void 0;', 'continuity', 'failed pause retains'],
+  ['host', "!one(this.#source, 'SELECT 1 FROM pauses')", 'true', 'storage', 'restart ack DIRECT'],
+  ['host', 'const plain = digest([c.payloadDigest, k, false])', 'const plain = identity', 'recheck', 'settles the same failed'],
+  ['host', 'verifyCommand(db, row.binding, c);', '', 'continuity', 'replaced grant'],
+  ['ledger', 'verifyCommand(db, row.seal, c);', '', 'continuity', 'resealed'],
+  ['ledger', 't.stop.state === t.state && t.state === stoppedState(t)', 'true', 'continuity', 'invent a result PUBLISHED'],
+  ['ledger', "manual || op.permit, 'MISSING_PERMIT'", "true, 'MISSING_PERMIT'", 'continuity', 'proof cannot conceal'],
+  ['ledger', 'fact.status === op.status', 'true', 'continuity', 'lost pre-permit owner'],
+  ['ledger', 'digest(objects) === digest(t.objects)', 'true', 'continuity', 'altered object'],
+  ['ledger', 't.disputed === !!dispute', 'true', 'continuity', 'clearing a dispute'],
+  ['sqlite', 'stamp === tip.previous', 'true', 'continuity', 'older execution file'],
+  ['sqlite', 'this.#align(db) === next', 'true', 'continuity', 'busy witness'],
+  ['engine', 'replies <= 1', 'true', 'continuity', 'swallowed duplicate'],
+  ['engine', 'access(this.#host, request, purpose);', 'this.#deciding = false; access(this.#host, request, purpose);', 'continuity', 'access reentry'],
+  ['events', "if (old.status !== 'UNKNOWN')", "if (old.workId !== e.workId) return 'dispute'; if (old.status !== 'UNKNOWN')", 'continuity', 'compatible UNKNOWN']
 ]
 const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
 try {

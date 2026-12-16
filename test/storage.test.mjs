@@ -8,9 +8,9 @@ import { input } from '../examples/local.mjs'
 import { event, follow, grant, rig } from './support.mjs'
 
 // Pin the actual writer's maximum page count. No production fault switches.
-function full(t, r, table, name = 'execution', when = '') {
+function full(t, r, table, name = 'execution', when = '', operation = 'INSERT') {
   r.db(`CREATE TABLE filler(b BLOB);
-    CREATE TRIGGER fill BEFORE INSERT ON ${table} ${when}
+    CREATE TRIGGER fill BEFORE ${operation} ON ${table} ${when}
     BEGIN INSERT INTO filler VALUES(zeroblob(1048576)); END;`, name)
   const proto = DatabaseSync.prototype
   const original = proto.exec
@@ -353,3 +353,27 @@ for (const first of ['ack', 'revoke']) for (const mode of ['DIRECT', 'MANUAL']) 
     assert.equal(adapter.hits().length, 2)
   })
 }
+
+test('T13 T37 SQLITE_FULL between permit commit and the continuity witness', async t => {
+  let restore
+  const r = rig(t, { engine: { checkpoint(stage) {
+    if (stage === 'INTENT') restore = full(t, r, 'witness', 'continuity', '', 'UPDATE')
+  } } })
+  const { p, db, register, adapter } = r
+  const [a] = register()
+  await assert.rejects(p.run(a.targetId, 0), error => {
+    assert.ok(error instanceof AggregateError)
+    assert.equal(error.errors.length, 2)
+    return error.errors.every(isFull)
+  })
+  restore()
+  assert.equal(db('SELECT * FROM permits').length, 1)
+  assert.equal(db('SELECT previous FROM continuity')[0].previous, db('SELECT stamp FROM witness', 'continuity')[0].stamp)
+  await assert.rejects(p.run(a.targetId, 1), /RECOVERY_REQUIRED/)
+  p.recover()
+  const after = p.target(a.targetId)
+  assert.equal(after.state, 'UNKNOWN')
+  await assert.rejects(p.run(a.targetId, after.version), /NOT_RUNNABLE/)
+  assert.equal(db('SELECT current FROM continuity')[0].current, db('SELECT stamp FROM witness', 'continuity')[0].stamp)
+  assert.equal(adapter.hits().length, 0)
+})

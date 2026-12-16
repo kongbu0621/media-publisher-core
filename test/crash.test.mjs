@@ -26,6 +26,7 @@ function check(dir, permits, hits) {
 }
 for (const [point, permits, hits, before, after] of [
   ['before', 1, 1, 'QUEUED', 'PUBLISHED'], ['INTENT', 1, 1, 'IN_FLIGHT', 'UNKNOWN'],
+  ['witness', 2, 1, 'IN_FLIGHT', 'UNKNOWN'],
   ['PERMITTED', 2, 1, 'IN_FLIGHT', 'UNKNOWN'], ['received', 2, 2, 'IN_FLIGHT', 'UNKNOWN'],
   ['RETAINED', 2, 2, 'IN_FLIGHT', 'PUBLISHED'], ['STAGED', 2, 2, 'IN_FLIGHT', 'PUBLISHED'],
   ['ACK', 2, 2, 'PUBLISHED', 'PUBLISHED']

@@ -42,8 +42,9 @@ export function inspect(directory: string, requestId: string, host: Pick<Host, '
   access(host, requestId, 'READ')
   const db = new DatabaseSync(join(directory, 'execution.sqlite'), { readOnly: true })
   try {
-    check(one<{ user_version: number }>(db, 'PRAGMA user_version')?.user_version === 1, 'UNSUPPORTED_STORE')
-    return transaction(db, () => batch(db, requestId), true)
+    const version = one<{ user_version: number }>(db, 'PRAGMA user_version')?.user_version
+    check(version === 1 || version === 2, 'UNSUPPORTED_STORE')
+    return transaction(db, () => batch(db, requestId, version === 1), true)
   } finally { db.close() }
 }
 
@@ -67,6 +68,13 @@ export class Publisher {
   }
   #open() {
     requireThat(!this.#closing && !this.#deciding && !this.#syncing, 'CONTROLLER_UNAVAILABLE')
+  }
+  #access(request: string, purpose: 'READ' | 'STOP' | 'REPORT') {
+    // No callback may enter between testing and reserving an active slot,
+    // or start closing the controller before that slot is visible.
+    this.#deciding = true
+    try { access(this.#host, request, purpose) }
+    finally { this.#deciding = false }
   }
   recover() {
     this.#open()
@@ -96,13 +104,13 @@ export class Publisher {
   }
   get(requestId: string) {
     this.#open()
-    access(this.#host, requestId, 'READ')
+    this.#access(requestId, 'READ')
     const db = this.#store.db
     return transaction(db, () => batch(db, requestId), true)
   }
   #load(targetId: string, purpose: 'READ' | 'STOP' | 'REPORT' = 'READ') {
     const o = original(this.#store.db, targetId)
-    access(this.#host, o.command.requestId, purpose)
+    this.#access(o.command.requestId, purpose)
     return o
   }
   target(targetId: string) {
@@ -118,7 +126,7 @@ export class Publisher {
     this.#store.ready(term)
     const nonce = randomUUID()
     const subjects = selected.map(({ platform, stableAccountId }) => ({ platform, stableAccountId }))
-    let called = false, complete = false, open = true
+    let replies = 0, complete = false, open = true
     let result: T
     this.#deciding = true
     try {
@@ -126,8 +134,7 @@ export class Publisher {
       // changed identity or trigger revocation, even on the last check.
       for (const target of selected) checkAdapter(this.#adapter, target)
       const returned: unknown = this.#host.decide(freeze({ nonce, point, command: c, subjects }), reply => {
-        requireThat(open && !called, 'INVALID_REPLY')
-        called = true
+        requireThat(open && ++replies === 1, 'INVALID_REPLY')
         requireThat(reply?.nonce === nonce && reply.allowed === true, 'DENIED')
         const now = reply.now
         integer(now)
@@ -144,6 +151,7 @@ export class Publisher {
         // An async host cannot keep the local decision serialized.
         void returned.catch(() => undefined)
       }
+      requireThat(replies <= 1, 'INVALID_REPLY')
       requireThat(returned === undefined && complete, 'NO_REPLY')
       this.#store.ready(term)
     } finally { open = false; this.#deciding = false }
@@ -153,7 +161,7 @@ export class Publisher {
   confirm(requestId: string, plan: Plan, approval: Approval) {
     this.#open()
     const c = command(requestId, plan, approval)
-    access(this.#host, requestId, 'READ')
+    this.#access(requestId, 'READ')
     const record = stored(this.#store.db, requestId)
     if (record) requireThat(record.command.payloadDigest === c.payloadDigest, 'ID_CONFLICT')
     else this.#decide(this.#store.ready(), 'REGISTER', c, c.plan.targets, db => register(db, c, false))
@@ -175,7 +183,7 @@ export class Publisher {
   }
   withdraw(requestId: string, plan: Plan, approval: Approval, subject: TargetKey) {
     this.#open()
-    access(this.#host, requestId, 'STOP')
+    this.#access(requestId, 'STOP')
     const c = command(requestId, plan, approval)
     const chosen = freeze({ platform: subject.platform, stableAccountId: subject.stableAccountId })
     requireThat(c.plan.targets.some(t => key(t) === key(chosen)), 'WRONG_SUBJECT')
@@ -323,7 +331,7 @@ export class Publisher {
       const op = issued(t)
       if (op?.operationId !== owner.op || op.status !== 'IN_FLIGHT') return
       const unsent = canAttest(db, t, this.#holder(owner.id))
-      settle(t, unsent ? 'NOT_SENT' : 'UNKNOWN')
+      settle(db, t, unsent ? 'NOT_SENT' : 'UNKNOWN')
       forget(db, owner.id)
       save(db, t)
     })

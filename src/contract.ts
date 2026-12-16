@@ -272,3 +272,18 @@ export function command(requestId: string, plan: Plan, approval: Approval): Comm
   const payloadDigest = digest(['Confirm/v1', fixed.planDigest, digest(a)])
   return freeze({ requestId, plan: fixed, approval: expected, payloadDigest })
 }
+
+// A valid outer record digest alone does not prove that its fields match
+// the approved command. Rebuild once for each change of verified digest.
+// Keep at most one digest per connection, never an authorization decision.
+const validated = new WeakMap<object, string>()
+export function verifyCommand(connection: object, seal: string, c: Command) {
+  if (validated.get(connection) === seal) return
+  try {
+    const rebuilt = command(c.requestId, c.plan, c.approval)
+    requireThat(digest(rebuilt) === digest(c), 'INVALID_BINDING')
+  } catch (cause) {
+    throw new Error('COMMAND_MISMATCH', { cause })
+  }
+  validated.set(connection, seal)
+}

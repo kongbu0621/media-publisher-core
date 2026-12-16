@@ -96,7 +96,9 @@ function ordering(op: Operation, e: Receipt, history: Receipt[]): Order {
     if (e.workId && negative(op.status)) return 'dispute'
     if (!old) return negative(op.status) ? 'old' : 'advance'
     if (old.status !== 'UNKNOWN') return 'old'
-    return progression(old, e)
+    // Missing identifiers on a poll do not contradict more complete
+    // evidence. The history check above still rejects distinct works.
+    return e.revision !== null && (old.revision === null || e.revision > old.revision) ? 'advance' : 'old'
   }
 
   if (negative(op.status)) return 'dispute'
@@ -108,7 +110,7 @@ function ordering(op: Operation, e: Receipt, history: Receipt[]): Order {
   return progression(old, e)
 }
 
-function dispute(db: DatabaseSync, affected: Original[]) {
+function dispute(db: DatabaseSync, event: string, affected: Original[]) {
   const ids = new Set<string>()
   for (const o of affected) {
     for (const r of all<{ id: string }>(db, 'SELECT id FROM targets WHERE subject=? AND asset=?', key(o.state), asset(o)))
@@ -117,6 +119,7 @@ function dispute(db: DatabaseSync, affected: Original[]) {
   for (const target of ids) {
     const t = original(db, target).state
     if (!t.disputed) {
+      change(db, "INSERT INTO decisions VALUES(?,'DISPUTE',?,?)", target, t.version + 1, event)
       t.disputed = true
       save(db, t)
     }
@@ -153,14 +156,14 @@ export function observe(db: DatabaseSync, e: Receipt): boolean {
   const impossible = (!op.permit && op.action.step !== 'HANDOFF' || op.status === 'NOT_SENT') &&
     !negative(e.status) && (e.status !== 'UNKNOWN' || !!e.workId)
   if (others.length || order === 'dispute' || impossible || t.disputed) {
-    dispute(db, [o, ...others.map(r => original(db, r.id))])
+    dispute(db, e.eventId, [o, ...others.map(r => original(db, r.id))])
   } else if (order === 'advance' && issued(t) === op) {
     if (e.status === 'PUBLISHED' && op.status !== 'PUBLISHED') {
       change(db, 'INSERT INTO proofs VALUES(?,?,?,?)', op.operationId, key(t), e.workId, e.eventId)
     }
     if (e.object && !op.latest?.object) t.objects.push(e.object)
     op.latest = e
-    settle(t, e.status)
+    settle(db, t, e.status)
     forget(db, t.targetId)
     save(db, t)
   }

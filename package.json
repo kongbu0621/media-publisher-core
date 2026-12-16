@@ -24,6 +24,7 @@
     "dist/execution.js",
     "dist/execution.d.ts",
     "docs/API.md",
+    "docs/DATABASE.md",
     "examples/local.mjs"
   ],
   "exports": {

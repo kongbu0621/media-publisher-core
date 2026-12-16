@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
@@ -37,7 +38,7 @@ export function directory(path: string): string {
   return realpathSync(path)
 }
 
-export function database(dir: string, name: string, schema: string, initialize: boolean): DatabaseSync {
+export function database(dir: string, name: string, schema: string, initialize: boolean, version: 1 | 2 = 1): DatabaseSync {
   const file = join(dir, name)
   const exists = existsSync(file)
   check(exists || initialize, 'MISSING_STORE')
@@ -47,13 +48,75 @@ export function database(dir: string, name: string, schema: string, initialize: 
     db.exec('PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=0')
     if (!exists) {
       db.exec('PRAGMA journal_mode=WAL')
-      transaction(db, () => db.exec(schema + '; PRAGMA user_version=1'))
+      transaction(db, () => db.exec(schema + '; PRAGMA user_version=' + version))
     }
-    check(one<{ user_version: number }>(db, 'PRAGMA user_version')?.user_version === 1 &&
+    check(one<{ user_version: number }>(db, 'PRAGMA user_version')?.user_version === version &&
       one<{ journal_mode: string }>(db, 'PRAGMA journal_mode')?.journal_mode === 'wal', 'UNSUPPORTED_STORE')
     return db
   } catch (error) {
     db.close()
     throw error
+  }
+}
+
+export const chainSchema = `CREATE TABLE continuity(
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), current TEXT NOT NULL, previous TEXT
+) STRICT`
+
+// The controller still owns the only write lock. The independent witness
+// records no commands, permissions or outcomes. Every changed transaction
+// advances the ledger first. Its successor may start only after witnessing
+// that exact commit, so a crash can leave the witness at most one link behind.
+export class Continuity {
+  readonly #witness: DatabaseSync
+  constructor(dir: string, ledger: DatabaseSync, initial: string, fresh: boolean) {
+    const schema = 'CREATE TABLE witness(singleton INTEGER PRIMARY KEY CHECK(singleton=1), stamp TEXT NOT NULL) STRICT'
+    this.#witness = database(dir, 'continuity.sqlite', schema, fresh)
+    try {
+      if (fresh) transaction(this.#witness, () =>
+        change(this.#witness, 'INSERT INTO witness VALUES(1,?)', initial))
+      this.#align(ledger)
+    } catch (error) { this.close(); throw error }
+  }
+  close() { this.#witness.close() }
+
+  #stamp() {
+    const row = one<{ stamp: string }>(this.#witness, 'SELECT stamp FROM witness WHERE singleton=1')
+    check(row?.stamp, 'MISSING_WITNESS')
+    return row.stamp
+  }
+  #align(ledger: DatabaseSync) {
+    const tip = one<{ current: string; previous: string | null }>(ledger,
+      'SELECT current,previous FROM continuity WHERE singleton=1')
+    check(tip?.current, 'MISSING_CONTINUITY')
+    const stamp = this.#stamp()
+    if (stamp !== tip.current) {
+      check(stamp === tip.previous, 'STORE_ROLLBACK')
+      transaction(this.#witness, () => {
+        change(this.#witness, 'UPDATE witness SET stamp=? WHERE singleton=1 AND stamp=?', tip.current, stamp)
+        check(this.#stamp() === tip.current, 'WITNESS_MISMATCH')
+      })
+    }
+    return tip.current
+  }
+  write<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T): T {
+    const previous = this.#align(db)
+    const changes = () => one<{ n: number }>(db, 'SELECT total_changes() AS n')!.n
+    let next = previous
+    const result = transaction(db, () => {
+      const before = changes()
+      const value = fn(db)
+      if (changes() !== before) {
+        next = randomUUID()
+        change(db, 'UPDATE continuity SET previous=current,current=? WHERE singleton=1 AND current=?', next, previous)
+        check(one(db, 'SELECT 1 FROM continuity WHERE singleton=1 AND current=? AND previous=?',
+          next, previous), 'CONTINUITY_MISMATCH')
+      }
+      return value
+    })
+    // Do not return a permit or acknowledge an inbox event on a failed
+    // second commit. The ordinary recovery path can complete this link.
+    check(this.#align(db) === next, 'CONTINUITY_MISMATCH')
+    return result
   }
 }

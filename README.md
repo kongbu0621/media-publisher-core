@@ -40,6 +40,8 @@ node node_modules/@kongbu0621/media-publisher-core/examples/local.mjs
 
 读取 [API](docs/API.md)、[数据库与恢复](docs/DATABASE.md) 和 [验收记录](docs/ACCEPTANCE.md)。执行库只支持本机单写。发送后收不到证据时保持未决，不承诺跨机或平台外的全局恰好一次。真实身份、批准、不可变素材和平台证据由可信宿主与适配器提供。
 
+**已有开发库请先核对版本。** 本次 P0b 执行库和模拟来源库使用 SQLite 格式 v2。首次初始化后保留整个目录，包含独立保存提交进度的 `continuity.sqlite`。执行库单独恢复旧快照会拒绝启动。旧版 P0b 的执行库可用 `inspect` 只读核对，没有自动迁移。若多份文件一起回退，须先隔离外发并与独立记录核对。
+
 ## P0a 兼容性
 
 `simulatedTargets()` 返回两组虚构规则、入口和能力。根入口只接受最终 `fields`、可选独立 `cover`、同一份受检视频、目标数组和 UTC 毫秒时间 `asOf`。详见[预演测试](test/preview.test.mjs)。`LOCAL_ONLY` 不能用于正式确认。

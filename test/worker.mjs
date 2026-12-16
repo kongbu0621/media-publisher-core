@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite'
 import { Publisher, inspect } from '../dist/engine.js'
 import { SimulatedPlatform, SimulatedHost } from '../dist/simulation.js'
 import { grant } from './support.mjs'
@@ -8,6 +9,15 @@ const [directory, mode, epoch] = process.argv.slice(2)
 const kill = () => process.kill(process.pid, 'SIGKILL')
 const initialize = !['resume', 'resolve', 'contend'].includes(mode)
 let armed = false
+if (mode === 'witness') {
+  const prepare = DatabaseSync.prototype.prepare
+  let permitted = false
+  DatabaseSync.prototype.prepare = function (sql) {
+    if (armed && sql.startsWith('INSERT INTO permits')) permitted = true
+    if (permitted && sql.startsWith('UPDATE witness')) kill()
+    return prepare.call(this, sql)
+  }
+}
 const reached = Promise.withResolvers(), success = Promise.withResolvers()
 const adapter = new SimulatedPlatform(directory, {
   initialize,
