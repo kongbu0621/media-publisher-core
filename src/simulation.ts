@@ -51,7 +51,7 @@ export class SimulatedPlatform implements Adapter, Sender {
   }
   emit(raw: Receipt) {
     const e = receipt(raw)
-    this.#store.write(() => this.#record(e, true))
+    this.#store.write(() => this.#record(e, true), 'pending')
   }
   #hit(d: Delivery, event: string | null) {
     isolatedChange(this.#db, 'INSERT INTO hits(op,id,subject,step,event,data) VALUES(?,?,?,?,?,?)',
@@ -80,7 +80,7 @@ export class SimulatedPlatform implements Adapter, Sender {
     this.#store.write(() => {
       this.#hit(d, e.eventId)
       this.#record(e, !lost)
-    })
+    }, 'pending')
     await this.#options.accepted?.(d, bytes, signal)
     if (lost) throw Error('RESPONSE_LOST')
   }
@@ -92,11 +92,12 @@ export class SimulatedPlatform implements Adapter, Sender {
       d.operationId, d.targetId, key(d), d.action.step)
     const event = row?.event
     if (event) this.#store.write(() =>
-      isolatedChange(this.#db, 'UPDATE events SET pending=1 WHERE event=?', event))
+      isolatedChange(this.#db, 'UPDATE events SET pending=1 WHERE event=?', event), 'pending')
   }
   progress() { return this.#store.progress() }
   pending() {
-    return all<EventRow>(this.#db, 'SELECT * FROM events WHERE pending=1 ORDER BY rowid').map(decode)
+    return this.#store.checked('pending', () =>
+      all<EventRow>(this.#db, 'SELECT * FROM events WHERE pending=1 ORDER BY rowid').map(decode))
   }
   verify(e: Receipt) {
     const row = one<EventRow>(this.#db, 'SELECT * FROM events WHERE event=?', e.eventId)
@@ -107,6 +108,6 @@ export class SimulatedPlatform implements Adapter, Sender {
       check(syncResult(this.verify(e)) === true)
       isolatedChange(this.#db, 'UPDATE events SET pending=0 WHERE event=? AND pending=1', e.eventId)
       check(one(this.#db, 'SELECT 1 FROM events WHERE event=? AND pending=0', e.eventId))
-    })
+    }, 'pending')
   }
 }

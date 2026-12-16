@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
@@ -84,6 +84,60 @@ export const chainSchema = `CREATE TABLE continuity(
 
 type Role = 'host' | 'source' | 'receiver'
 
+type Queue = 'pending' | 'pauses'
+type QueueEdit = Queue | 'retain' | 'upgrade'
+type Seals = Record<Queue, string>
+
+// A commit ID alone can detect a restored file but not a missing row at
+// the current tip. Bind each simulator's outstanding obligations to that
+// same independently witnessed commit. Never depend on SQLite row order.
+function queueSeal(db: DatabaseSync, role: Role, kind: Queue) {
+  const sql = kind === 'pauses' ? 'SELECT identity FROM pauses ORDER BY identity' :
+    role === 'receiver' ? 'SELECT event,data,seal FROM events WHERE pending=1 ORDER BY event' :
+      'SELECT event,data,seal FROM inbox ORDER BY event'
+  const hash = createHash('sha256').update(role + '/' + kind)
+  for (const row of db.prepare(sql).iterate()) hash.update(JSON.stringify(row)).update('\n')
+  return hash.digest('hex')
+}
+
+function baseline(db: DatabaseSync, role: Role): Seals {
+  return { pending: queueSeal(db, role, 'pending'), pauses: role === 'source' ? queueSeal(db, role, 'pauses') : '-' }
+}
+function encode(seals: Seals) { return [randomUUID(), seals.pending, seals.pauses].join(':') }
+function decode(stamp: string, role: Role): Seals {
+  const fields = stamp.split(':')
+  const [, pending, pauses] = fields
+  const valid = (v: string) => /^[0-9a-f]{64}$/.test(v)
+  check(fields.length === 3 && pending && valid(pending) && pauses &&
+    (role === 'source' ? valid(pauses) : pauses === '-'), 'INVALID_QUEUE_STAMP')
+  return { pending, pauses }
+}
+function legacyStamp(value: string) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+}
+
+// Only an edit to a specific queue may advance its seal. In particular,
+// a new clock reading or a successful revocation cannot bless an inbox
+// with a missing event. The execution ledger has no simulator queues.
+function queueChange(db: DatabaseSync, role: Role, previous: string, edit?: QueueEdit) {
+  const upgrade = edit === 'upgrade' && legacyStamp(previous)
+  const seals = upgrade ? baseline(db, role) : decode(previous, role)
+  const kind = edit === 'retain' ? 'pending' : edit === 'upgrade' ? undefined : edit
+  const intact = !kind || seals[kind] === queueSeal(db, role, kind)
+  check(intact || edit === 'retain', 'QUEUE_MISMATCH')
+  return {
+    upgrade, seals,
+    finish() {
+      if (!kind) return
+      // A destination may have lost the very copy still owned upstream.
+      // A replay must then restore the exact prior set before any ack.
+      const after = queueSeal(db, role, kind)
+      check(intact || after === seals[kind], 'QUEUE_MISMATCH')
+      seals[kind] = after
+    }
+  }
+}
+
 // The execution ledger keeps its existing independent witness. The three
 // simulation roles share only a progress file, each with a separate row.
 // No transaction holds that file while calling into another store.
@@ -129,17 +183,19 @@ export class Continuity {
     // witness fails. Inspect the queue in that same SQLite snapshot.
     return transaction(db, () => read(this.#align(db)), true)
   }
-  write<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T): T {
+  write<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T, edit?: QueueEdit): T {
     let next = ''
     const result = transaction(db, () => {
       // Serialize alignment with every other writer of this role. A
       // previous commit can be at most one link ahead of its witness.
       const previous = this.#align(db)
       next = previous
+      const queues = this.#slot === 1 ? undefined : queueChange(db, this.#slot, previous, edit)
       const before = changes(db)
       const value = fn(db)
-      if (changes(db) !== before) {
-        next = randomUUID()
+      queues?.finish()
+      if (changes(db) !== before || queues?.upgrade) {
+        next = queues ? encode(queues.seals) : randomUUID()
         isolatedChange(db, 'UPDATE continuity SET previous=current,current=? WHERE singleton=1 AND current=?', next, previous)
         check(one(db, 'SELECT 1 FROM continuity WHERE singleton=1 AND current=? AND previous=?',
           next, previous), 'CONTINUITY_MISMATCH')
@@ -156,7 +212,9 @@ export class Continuity {
 export class SimulationStore {
   readonly db: DatabaseSync
   readonly #progress: Continuity
+  readonly #role: Role
   constructor(dir: string, role: Role, schema: string, initialize: boolean) {
+    this.#role = role
     const name = role + '.sqlite'
     const fresh = !existsSync(join(dir, name))
     if (fresh && initialize) {
@@ -171,17 +229,34 @@ export class SimulationStore {
         check(!['host', 'source', 'receiver'].some(r => existsSync(join(dir, r + '.sqlite'))), 'MISSING_STORE')
       }
     }
-    const initial = randomUUID()
     this.db = database(dir, name, schema + ';' + chainSchema, initialize, role === 'source' ? 3 : 2)
     try {
+      const initial = fresh ? encode(baseline(this.db, role)) : ''
       if (fresh) transaction(this.db, () =>
         isolatedChange(this.db, 'INSERT INTO continuity VALUES(1,?,NULL)', initial))
       this.#progress = new Continuity(dir, this.db, initial, fresh, role)
+      try {
+        // Enroll the old UUID-only format once, under the role's writer
+        // and after checking its independent progress. Never reset a seal.
+        if (!fresh && legacyStamp(this.progress())) this.write(() => {}, 'upgrade')
+      } catch (error) { this.#progress.close(); throw error }
     } catch (error) { this.db.close(); throw error }
   }
   snapshot<T>(read: (stamp: string) => T) { return this.#progress.snapshot(this.db, read) }
   progress() { return this.snapshot(stamp => stamp) }
-  write<T>(fn: () => T) { return this.#progress.write(this.db, fn) }
+  write<T>(fn: () => T, edit?: QueueEdit) { return this.#progress.write(this.db, fn, edit) }
+  // A local inspection can still see a committed original while its
+  // independent witness is busy. Admission also requires progress().
+  checked(kind: Queue): void
+  checked<T>(kind: Queue, read: () => T): T
+  checked<T>(kind: Queue, read?: () => T) {
+    const inspect = () => {
+      const tip = one<{ current: string }>(this.db, 'SELECT current FROM continuity WHERE singleton=1')
+      check(tip && decode(tip.current, this.#role)[kind] === queueSeal(this.db, this.#role, kind), 'QUEUE_MISMATCH')
+      return read?.()
+    }
+    return this.db.isTransaction ? inspect() : transaction(this.db, inspect, true)
+  }
   close() {
     try { this.#progress.close() } finally { this.db.close() }
   }

@@ -77,8 +77,8 @@ const mutations = [
     'boundaries', 'last continuity write|one role cannot erase'],
   ['sqlite', 'stamp === tip.previous', 'this.#slot !== 1 || stamp === tip.previous', 'boundaries', 'stale single'],
   ['sqlite', "if (fresh && initialize)", "if (false)", 'boundaries', 'cannot recreate missing receiver'],
-  ...['receiver', 'source', 'host'].map(role => ['sqlite', 'if (changes(db) !== before)',
-    "if (this.#slot !== '" + role + "' && changes(db) !== before)", 'boundaries', 'failed progress update retains']),
+  ...['receiver', 'source', 'host'].map(role => ['sqlite', 'if (changes(db) !== before || queues?.upgrade)',
+    "if (this.#slot !== '" + role + "' && (changes(db) !== before || queues?.upgrade))", 'boundaries', 'failed progress update retains']),
   ['engine', 'checkPending(db, subjects, pending);', 'void 0;', 'admission', 'registration receiver both'],
   ['host', 'pending: links', 'pending: []', 'admission', 'registration source both'],
   ['ledger', 'link.targetId, link.operationId)', "'unknown', link.operationId)", 'admission', 'registration host target'],
@@ -146,7 +146,18 @@ const mutations = [
     'evidence', 'another video observation_bindings'],
   ['events', "change(db, 'INSERT INTO observation_bindings",
     "if (order !== 'old') change(db, 'INSERT INTO observation_bindings",
-    'evidence', 'ignored binding insert']
+    'evidence', 'ignored binding insert'],
+  ['sqlite', 'intact || after === seals[kind]', 'true', 'queues', 'different replay cannot replace'],
+  ['sqlite', "intact || edit === 'retain'", 'true', 'queues', 'new arrival cannot conceal'],
+  ['sqlite', 'WHERE pending=1 ORDER BY event', 'ORDER BY event', 'queues', 'missing late event blocks approved successor receiver DIRECT'],
+  ['sqlite', 'hash.update(JSON.stringify(row))', 'hash.update("row")', 'queues', 'same row count cannot conceal'],
+  ['sqlite', 'if (!fresh && legacyStamp(this.progress()))', 'if (false)', 'queues', 'migration of UUID-only'],
+  ['host', "this.#source.checked('pending');", 'void 0;', 'queues', 'damaged queue as empty source'],
+  ['host', "this.#source.checked('pauses');", 'void 0;', 'queues', 'lost pause cannot reopen authorization, restart true'],
+  ['host', "this.#host.checked('pending', () => pending(this.#db))", 'pending(this.#db)',
+    'queues', 'missing late event blocks approved successor host MANUAL'],
+  ['simulation', "this.#store.checked('pending', () => all", '((_, read) => read())("pending", () => all',
+    'queues', 'missing late event blocks approved successor receiver MANUAL']
 ]
 const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
 try {

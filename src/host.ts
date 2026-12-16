@@ -132,7 +132,7 @@ function keep(store: SimulationStore, e: Receipt) {
   store.write(() => {
     if (!present(db, e)) isolatedChange(db, 'INSERT INTO inbox VALUES(?,?,?)', e.eventId, JSON.stringify(e), digest(e))
     check(present(db, e), 'INBOX_NOT_SAVED')
-  })
+  }, 'retain')
 }
 // The destination has already committed. Hold its local writer while
 // verifying the exact copy and acknowledging only that upstream event.
@@ -141,7 +141,7 @@ function handover(store: SimulationStore, e: Receipt, acknowledge: () => void) {
   const destination = store.db
   store.write(() => {
     check(present(destination, e), 'INBOX_NOT_SAVED')
-    syncResult(acknowledge())
+    store.checked('pending', () => { syncResult(acknowledge()) })
   })
 }
 function remove(store: SimulationStore, e: Receipt) {
@@ -150,7 +150,7 @@ function remove(store: SimulationStore, e: Receipt) {
     check(present(db, e))
     isolatedChange(db, 'DELETE FROM inbox WHERE event=? AND seal=?', e.eventId, digest(e))
     check(!one(db, 'SELECT 1 FROM inbox WHERE event=?', e.eventId), 'ACK_FAILURE')
-  })
+  }, 'pending')
 }
 
 export interface HostOptions {
@@ -221,7 +221,7 @@ export class SimulatedHost implements Host {
       this.#source.write(() => {
         scopedChange(this.#source.db, 'INSERT OR IGNORE INTO pauses VALUES(?)', identity)
         check(one(this.#source.db, 'SELECT 1 FROM pauses WHERE identity=?', identity), 'PAUSE_NOT_SAVED')
-      })
+      }, 'pauses')
       this.#blocked.delete(identity)
     } catch (error) { failures.push(error) }
     // A full staging store must not discard a revocation the host can
@@ -246,7 +246,7 @@ export class SimulatedHost implements Host {
     this.#source.write(() => {
       scopedChange(this.#source.db, 'DELETE FROM pauses WHERE identity IN (?,?)', identity, plain)
       check(!one(this.#source.db, 'SELECT 1 FROM pauses WHERE identity IN (?,?)', identity, plain), 'PAUSE_NOT_CLEARED')
-    })
+    }, 'pauses')
     if (withdraw) this.#blocked.delete(digest([c.payloadDigest, k, false]))
   }
   revoke(requestId: string, subject: TargetKey) {
@@ -281,7 +281,9 @@ export class SimulatedHost implements Host {
   }
 
   #requireReady() {
-    requireThat(!this.#blocked.size && this.#synced && !one(this.#source.db, 'SELECT 1 FROM pauses'), 'HOST_PAUSED')
+    this.#source.checked('pauses', () => {
+      requireThat(!this.#blocked.size && this.#synced && !one(this.#source.db, 'SELECT 1 FROM pauses'), 'HOST_PAUSED')
+    })
   }
 
   #evidenceVersion() {
@@ -292,7 +294,11 @@ export class SimulatedHost implements Host {
   }
 
   #localVersion() {
-    return JSON.stringify([receivers.get(this.#sender)?.progress(), this.#source.progress()])
+    const receiver = receivers.get(this.#sender)
+    receiver?.checked('pending')
+    this.#source.checked('pending')
+    this.#host.checked('pending')
+    return JSON.stringify([receiver?.progress(), this.#source.progress()])
   }
 
   #unchanged(snapshot: string) {
@@ -402,7 +408,7 @@ export class SimulatedHost implements Host {
       syncResult(this.#options.checkpoint?.('RETAINED'))
       handover(this.#source, e, () => this.#sender.acknowledge(e))
     }
-    for (const e of pending(this.#source.db)) {
+    for (const e of this.#source.checked('pending', () => pending(this.#source.db))) {
       check(syncResult(this.#sender.verify(e)) === true, 'UNVERIFIED_SOURCE')
       keep(this.#host, e)
       syncResult(this.#options.checkpoint?.('STAGED'))
@@ -413,9 +419,10 @@ export class SimulatedHost implements Host {
     check(!syncResult(this.#sender.pending()).length && !pending(this.#source.db).length, 'INCOMPLETE_SYNC')
     check(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED')
     this.#host.progress()
+    this.#source.checked('pauses')
     this.#synced = true
   }
-  inbox() { return pending(this.#db) }
+  inbox() { return this.#host.checked('pending', () => pending(this.#db)) }
   verify(e: Receipt) { return present(this.#db, e) && syncResult(this.#sender.verify(e)) === true }
   acknowledge(e: Receipt) {
     check(syncResult(this.verify(e)) === true, 'UNVERIFIED_INBOX')
