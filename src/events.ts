@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { content, copy, exact, freeze, hash, id, integer, key, requireThat } from './contract.js'
 import type { Action, RemoteObject, TargetKey } from './contract.js'
-import { asset, forget, issued, observations, original, save, settle, verifyObservation } from './ledger.js'
+import { asset, ensureBindings, forget, issued, original, save, settle, verifyObservation } from './ledger.js'
 import type { Operation, Original, Status } from './ledger.js'
 import { all, change, check, one } from './sqlite.js'
 
@@ -149,16 +149,20 @@ export function observe(db: DatabaseSync, e: Receipt): boolean {
   const op = t.operations.find(a => a.operationId === e.operationId)
   if (!op || key(t) !== key(e) || digest(op.action) !== digest(e.action) ||
     (e.object && e.object.contentDigest !== content(o.target, op.action))) return false
+  ensureBindings(db)
   if (one(db, 'SELECT 1 FROM observations WHERE event=?', e.eventId)) {
     verifyObservation(db, e)
     return true
   }
-  const order = ordering(op, e, observations(db, e.targetId, e.operationId))
+  const order = ordering(op, e, o.observations.filter(row => row.operationId === e.operationId))
   const others = e.workId === null ? [] : all<{ id: string }>(db,
-    'SELECT DISTINCT id FROM observations WHERE subject=? AND work=? AND op<>?',
-    key(e), e.workId, e.operationId)
-  change(db, 'INSERT INTO observations VALUES(?,?,?,?,?,?,?)', e.eventId, e.targetId, e.operationId, key(e),
-    e.workId, JSON.stringify(e), digest(e))
+    `SELECT id FROM observations WHERE subject=? AND work=? AND op<>?
+     UNION SELECT id FROM observation_bindings WHERE subject=? AND work=? AND op<>?`,
+    key(e), e.workId, e.operationId, key(e), e.workId, e.operationId)
+  const identity = [e.eventId, e.targetId, e.operationId, key(e), e.workId]
+  const seal = digest(e)
+  change(db, 'INSERT INTO observations VALUES(?,?,?,?,?,?,?)', ...identity, JSON.stringify(e), seal)
+  change(db, 'INSERT INTO observation_bindings VALUES(?,?,?,?,?,?)', ...identity, seal)
   const impossible = (!op.permit && op.action.step !== 'HANDOFF' || op.status === 'NOT_SENT') &&
     !negative(e.status) && (e.status !== 'UNKNOWN' || !!e.workId)
   if (others.length || order === 'dispute' || impossible || t.disputed) {
@@ -174,5 +178,8 @@ export function observe(db: DatabaseSync, e: Receipt): boolean {
     save(db, t)
   }
   verifyObservation(db, e)
+  check(one(db, `SELECT 1 FROM observation_bindings
+    WHERE event=? AND id=? AND op=? AND subject=? AND work IS ? AND seal=?`, ...identity, seal),
+    'INCOMPLETE_EVIDENCE_INDEX')
   return true
 }

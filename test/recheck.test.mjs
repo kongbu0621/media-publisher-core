@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { existsSync, renameSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
+import { digest } from '@kongbu0621/media-platform-specs'
 import { Publisher, inspect } from '../dist/engine.js'
 import { input } from '../examples/local.mjs'
 import { event, follow, grant, rig } from './support.mjs'
@@ -172,6 +173,17 @@ test('T13 T65 missing ledger cannot bootstrap again behind an existing controlle
   q.recover()
   assert.equal(q.confirm(...args).targets[0].verified, true)
   assert.equal(adapter.hits().length, 1)
+})
+
+test('T60 T69 wrong latest observation body cannot override intact event and binding', async t => {
+  const { register, db, p } = rig(t)
+  const [a] = register()
+  await p.run(a.targetId, 0)
+  const raw = JSON.parse(db('SELECT body FROM targets WHERE id=?', 'execution', a.targetId)[0].body)
+  raw.operations[0].latest.visibility = 'public'
+  db('UPDATE targets SET body=? WHERE id=?', 'execution', JSON.stringify(raw), a.targetId)
+  db('UPDATE history SET seal=? WHERE id=? AND version=?', 'execution', digest(raw), a.targetId, raw.version)
+  assert.throws(() => p.target(a.targetId), /MISSING_OBSERVATION/)
 })
 
 test('T60 T64 wrong latest observation index cannot count via an older proof', async t => {

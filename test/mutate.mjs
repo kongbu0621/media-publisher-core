@@ -101,7 +101,7 @@ const mutations = [
   ['ledger', 'checkGuard(db, o);\n    verifyLineage(db, o);', 'checkGuard(db, o);', 'lineage', 'lose release evidence at INTENT'],
   ['ledger', 'owns(db, o);\n    requireThat(!t.stopped && c.id', 'checkGuard(db, o);\n    requireThat(!t.stopped && c.id',
     'lineage', 'lose release evidence at PERMITTED|lose release evidence at HANDOFF'],
-  ['ledger', 'releaseAt(db, parent.state, prior.version)', 'parent.state', 'lineage', 'after newer corroboration receipt'],
+  ['ledger', 'releaseAt(db, parent, prior.version)', 'parent.state', 'lineage', 'after newer corroboration receipt'],
   ['ledger', 'if (version === t.version)', 'if (version <= t.version)', 'lineage', 'after newer corroboration outcome'],
   ['ledger', 'WHERE id=? AND version=? AND seal=?', 'WHERE id=? AND version=? AND ? IS NOT NULL',
     'lineage', 'after newer corroboration seal'],
@@ -134,7 +134,19 @@ const mutations = [
   ['engine', '!active.startedStopped', '!t.stopped',
     'stop-replay', 'retry still owes the original borrower'],
   ['engine', "this.#commitStop('cancel',", "this.#commitStop('withdraw',",
-    'stop-replay', 'repeated stop preserves a later lookup MANUAL']
+    'stop-replay', 'repeated stop preserves a later lookup MANUAL'],
+  ['ledger', 'ensureBindings(db);', 'void 0;', 'evidence', 'recovery protects unselected v2 polls'],
+  ['ledger', 'parts.length !== 1', 'true', 'evidence', 'dropping only the binding table'],
+  ['ledger', 'expected.size === rows.length', 'true', 'evidence', 'missing poll blocks release across restart late'],
+  ['ledger', 'b.seal === row.seal', 'true', 'evidence', 'resealed change'],
+  ['ledger', 'if (fact.event === null)', 'if (true)', 'evidence', 'earlier v2 checks superseded'],
+  ['events', 'UNION SELECT id FROM observation_bindings', 'UNION SELECT id FROM observations',
+    'evidence', 'another video observations'],
+  ['events', 'SELECT id FROM observations WHERE subject', 'SELECT id FROM observation_bindings WHERE subject',
+    'evidence', 'another video observation_bindings'],
+  ['events', "change(db, 'INSERT INTO observation_bindings",
+    "if (order !== 'old') change(db, 'INSERT INTO observation_bindings",
+    'evidence', 'ignored binding insert']
 ]
 const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
 try {

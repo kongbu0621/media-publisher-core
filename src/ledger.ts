@@ -9,6 +9,14 @@ import type { Receipt } from './events.js'
 import { all, chainSchema, change, check, Continuity, database, directory, one, scopedChange, transaction } from './sqlite.js'
 
 const identitySchema = 'CREATE TABLE store_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL) STRICT'
+// Keep a second event-to-work binding, independent of the mutable result
+// projection. Even a poll that never advances the target can block release.
+const bindingSchema = `
+CREATE INDEX observations_by_target ON observations(id);
+CREATE TABLE observation_bindings(event TEXT PRIMARY KEY, id TEXT NOT NULL, op TEXT NOT NULL,
+ subject TEXT NOT NULL, work TEXT, seal TEXT NOT NULL) STRICT;
+CREATE INDEX bindings_by_target ON observation_bindings(id);
+CREATE INDEX bindings_by_work ON observation_bindings(subject,work);`
 const schema = `${identitySchema};
 ${chainSchema};
 CREATE TABLE commands(
@@ -40,6 +48,7 @@ CREATE TABLE observations(event TEXT PRIMARY KEY, id TEXT NOT NULL, op TEXT NOT 
  work TEXT, body TEXT NOT NULL, seal TEXT NOT NULL, FOREIGN KEY(op,id) REFERENCES actions(op,id)) STRICT;
 CREATE INDEX by_work ON observations(subject,work);
 CREATE INDEX by_operation ON observations(op);
+${bindingSchema}
 CREATE TABLE proofs(op TEXT PRIMARY KEY REFERENCES actions(op), subject TEXT NOT NULL,
  work TEXT NOT NULL, event TEXT NOT NULL REFERENCES observations(event), UNIQUE(subject,work)) STRICT;
 CREATE TABLE reports(id TEXT REFERENCES targets(id), source TEXT, work TEXT, time INTEGER,
@@ -88,7 +97,7 @@ export interface Batch {
   matched: number
 }
 export interface RecordSet { command: Command; batchId: string | null; ids: string[] }
-export interface Original { state: TargetState; command: Command; target: PlannedTarget }
+export interface Original { state: TargetState; command: Command; target: PlannedTarget; observations: Receipt[] }
 export interface Claim { id: string; op: string; token: string; term: string; version: number }
 
 export function version(v: number, room = 0) {
@@ -133,16 +142,48 @@ interface ObservationRow {
   seal: string
 }
 
-export function observations(db: DatabaseSync, id: string, op?: string): Receipt[] {
-  const rows = op === undefined
-    ? all<ObservationRow>(db, 'SELECT * FROM observations WHERE id=? ORDER BY rowid', id)
-    : all<ObservationRow>(db, 'SELECT * FROM observations WHERE id=? AND op=? ORDER BY rowid', id, op)
+function hasBindings(db: DatabaseSync) {
+  // The target index lives on the other table. Losing just one side of
+  // this extension must not trigger a fresh baseline on the next receipt.
+  const parts = all(db, "SELECT 1 FROM sqlite_schema WHERE name IN ('observation_bindings','observations_by_target')")
+  check(parts.length !== 1, 'INCOMPLETE_EVIDENCE_INDEX')
+  return parts.length === 2
+}
+
+function observations(db: DatabaseSync, t: TargetState, legacy: boolean): Receipt[] {
+  const rows = all<ObservationRow>(db, 'SELECT * FROM observations WHERE id=? ORDER BY rowid', t.targetId)
+  if (!legacy && hasBindings(db)) {
+    const bindings = all<Omit<ObservationRow, 'body'>>(db, 'SELECT * FROM observation_bindings WHERE id=?', t.targetId)
+    const expected = new Map(bindings.map(row => [row.event, row]))
+    check(expected.size === rows.length, 'MISSING_OBSERVATION')
+    for (const row of rows) {
+      const b = expected.get(row.event)
+      check(b && b.op === row.op && b.subject === row.subject && b.work === row.work && b.seal === row.seal,
+        'OBSERVATION_MISMATCH')
+    }
+  }
+  const actions = new Map(t.operations.map(op => [op.operationId, digest(op.action)]))
   return rows.map(row => {
     const e = JSON.parse(row.body) as Receipt
     check(e.eventId === row.event && e.targetId === row.id && e.operationId === row.op &&
-      key(e) === row.subject && e.workId === row.work && digest(e) === row.seal, 'OBSERVATION_MISMATCH')
+      key(e) === row.subject && e.workId === row.work && digest(e) === row.seal &&
+      row.subject === key(t) && actions.get(row.op) === digest(e.action), 'OBSERVATION_MISMATCH')
     return e
   })
+}
+
+// Older v2 ledgers have outcomes but no independent index. Validate their
+// referenced and unselected receipts before backfilling on recovery or
+// an earlier explicit sync. inspect() never creates a baseline.
+export function ensureBindings(db: DatabaseSync) {
+  if (hasBindings(db)) return
+  const targets = all<{ id: string }>(db, 'SELECT id FROM observations UNION SELECT id FROM outcomes')
+  let count = 0
+  for (const { id } of targets) count += original(db, id).observations.length
+  db.exec(bindingSchema)
+  check(scopedChange(db, `INSERT INTO observation_bindings
+    SELECT event,id,op,subject,work,seal FROM observations`) === count, 'INCOMPLETE_EVIDENCE_INDEX')
+  for (const { id } of targets) original(db, id)
 }
 
 export function verifyObservation(db: DatabaseSync, e: Receipt) {
@@ -213,6 +254,14 @@ function verifyFacts(db: DatabaseSync, t: TargetState, target: PlannedTarget, le
   if (t.state === 'CANCELLED') check(t.stop && !actions.length, 'INVALID_CANCELLATION')
   if (actions.length) check(t.state === issued(t)?.status, 'STATE_MISMATCH')
   else if (t.stop) check(t.stop.state === t.state && t.state === stoppedState(t), 'STATE_MISMATCH')
+  const history = observations(db, t, legacy)
+  const byEvent = new Map(history.map(e => [e.eventId, e]))
+  for (const fact of outcomes) {
+    if (fact.event === null) continue
+    const e = byEvent.get(fact.event)
+    check(e && e.operationId === fact.op && e.status === fact.status, 'MISSING_OBSERVATION')
+  }
+  return history
 }
 
 export function original(db: DatabaseSync, targetId: string, known?: RecordSet, legacy = false): Original {
@@ -235,8 +284,8 @@ export function original(db: DatabaseSync, targetId: string, known?: RecordSet, 
   }
   if (!t.operations.length && !t.stopped)
     check(t.state === (target.input.mode === 'MANUAL' ? 'HANDOFF_PENDING' : 'QUEUED'), 'STATE_MISMATCH')
-  verifyFacts(db, t, target, legacy)
-  return { state: t, command: r.command, target }
+  const history = verifyFacts(db, t, target, legacy)
+  return { state: t, command: r.command, target, observations: history }
 }
 
 export function view(db: DatabaseSync, o: Original): TargetView {
@@ -249,7 +298,7 @@ export function view(db: DatabaseSync, o: Original): TargetView {
     ? 'VERIFY_ONLY' : t.stopped ? 'NONE' : t.state === 'HANDOFF_PENDING' ? 'HANDOFF' :
       ['QUEUED', 'UPLOADED', 'DRAFTED'].includes(t.state) && t.operations.length < o.target.steps.length ? 'RUN' : 'NONE'
   return freeze({
-    ...t, verified, effect, next, observations: observations(db, t.targetId),
+    ...t, verified, effect, next, observations: o.observations,
     reports: all<ManualReport>(db, 'SELECT source,work,time FROM reports WHERE id=? ORDER BY rowid', t.targetId),
     cleanup: all<{ op: string | null; resource: string }>(db, 'SELECT op,resource FROM cleanup WHERE id=? ORDER BY rowid', t.targetId)
   })
@@ -336,6 +385,7 @@ export class Ledger {
   recover() {
     this.term = undefined
     this.write(db => {
+      ensureBindings(db)
       scopedChange(db, 'DELETE FROM live')
       const active = all<{ id: string }>(db, "SELECT id FROM targets WHERE state='IN_FLIGHT'")
       for (const { id } of active) {
@@ -368,7 +418,8 @@ export function save(db: DatabaseSync, t: TargetState) {
 // A stopped predecessor may acquire a newer receipt without invalidating
 // its transfer. Only the last outcome can advance after a valid release.
 // Rebuild that one field group and compare the complete historical seal.
-function releaseAt(db: DatabaseSync, t: TargetState, version: number) {
+function releaseAt(db: DatabaseSync, parent: Original, version: number) {
+  const t = parent.state
   check(t.stop && t.stop.version <= version && version <= t.version, 'TRANSFER_MISMATCH')
   if (version === t.version) return t // original() has checked the tip
   const op = issued(t)
@@ -378,7 +429,7 @@ function releaseAt(db: DatabaseSync, t: TargetState, version: number) {
     t.targetId, op.operationId, version)
   check(fact, 'TRANSFER_MISMATCH')
   const latest = fact.event === null ? null :
-    observations(db, t.targetId, op.operationId).find(e => e.eventId === fact.event)
+    parent.observations.find(e => e.eventId === fact.event && e.operationId === op.operationId)
   check(latest !== undefined, 'MISSING_OBSERVATION')
   const past = { ...t, version, state: fact.status,
     operations: t.operations.with(-1, { ...op, status: fact.status, latest }) }
@@ -413,7 +464,7 @@ function verifyLineage(db: DatabaseSync, tip: Original) {
     seen.add(prior.targetId)
     const parent = original(db, prior.targetId)
     transferable(parent, child.target, asset(child), prior)
-    const released = releaseAt(db, parent.state, prior.version)
+    const released = releaseAt(db, parent, prior.version)
     if (released !== parent.state)
       transferable({ ...parent, state: released }, child.target, asset(child), prior)
     child = parent

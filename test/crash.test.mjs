@@ -48,6 +48,8 @@ for (const [point, permits, hits, before, after] of [
     const proofs = sql(dir, 'SELECT op FROM proofs')
     assert.equal(proofs.length, after === 'PUBLISHED' || last && point === 'received' ? 2 : 1)
     assert.equal(sql(dir, 'SELECT * FROM observations').length, proofs.length)
+    assert.deepEqual(sql(dir, 'SELECT * FROM observation_bindings ORDER BY event'),
+      sql(dir, 'SELECT event,id,op,subject,work,seal FROM observations ORDER BY event'))
   }
 })
 test('T13 T21 T43 T47 independent reader and contender cannot recover a live owner', async t => {

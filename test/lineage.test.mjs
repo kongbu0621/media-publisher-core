@@ -127,6 +127,20 @@ test('T16 T25 T64 broken earlier release rolls back an unrelated first transfer'
   assert.equal(p.target(root.targetId).state, 'REJECTED')
 })
 
+test('T25 T29 transfer after newer corroboration receipt cannot substitute the release event', async t => {
+  const { p, register, root, mid, adapter, db } = await chain(t)
+  const [last] = register(follow(mid), 'last')
+  const later = event(root, { ...negative, revision: 5 })
+  adapter.emit(later)
+  p.sync()
+  // Both receipts are genuine and have the same status. Only the original
+  // one was available when the predecessor released its ownership.
+  db('UPDATE outcomes SET event=? WHERE id=? AND version<=? AND event IS NOT NULL',
+    'execution', later.eventId, root.targetId, root.version)
+  await assert.rejects(p.run(last.targetId, 0), /TRANSFER_MISMATCH/)
+  assert.equal(adapter.hits().length, 1)
+})
+
 for (const fault of ['intact', 'seal', 'outcome', 'receipt']) {
   test('T08 T25 T29 T69 transfer version after newer corroboration ' + fault, async t => {
     const { p, register, root, mid, adapter, db } = await chain(t)
