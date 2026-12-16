@@ -387,6 +387,9 @@ export class Publisher {
     if (!this.#closing) {
       this.#closing = this.#closed.promise
       const lives = [...this.#active.values()]
+      // An interrupt may synchronously flush a sibling's pending delivery.
+      // Bar the entire snapshot before any listener or promise hook runs.
+      for (const life of lives) life.stopAdmission()
       Promise.all(lives.map(l => l.finished.promise)).then(() => this.#store.close())
         .then(this.#closed.resolve, this.#closed.reject)
       for (const id of this.#active.keys()) this.#interrupt(id)

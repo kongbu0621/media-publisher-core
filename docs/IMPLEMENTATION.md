@@ -208,3 +208,7 @@ node --test test/{grant-batch,controller-wait,object-order,receiver-lookup,media
 ### alpha.6 升级与回归
 
 以 [alpha.5](https://github.com/kongbu0621/media-publisher-core/commit/771ea0987e892d8ac3b06b555b4df8e2ca3581e8) 作为第四组已构建旧版输入，连同 alpha.2 至 alpha.4 分别运行 `node test/upgrade.mjs <旧版目录>`。不改写旧表。每组均检查接收前停止和接收后四次离线重启，alpha.3 与 alpha.4 另保留各自历史上可创建的矛盾计划。严格编译后重新运行全部产品测试、次序矩阵、变异、积压基准、独立模型和打包验证。
+
+### alpha.7 迁移复验
+
+依次用 alpha.2 至 alpha.6 的独立已构建目录运行 `node test/upgrade.mjs /absolute/path/to/prior`。alpha.5 与 [alpha.6](https://github.com/kongbu0621/media-publisher-core/commit/f85ce19888d1e8f786470ece24f5ab7658ac00a5) 另检查同图像素比冲突。对 alpha.6 再执行 `node test/upgrade-release.mjs /absolute/path/to/alpha.6`，由旧引擎生成账本，当前模拟宿主提供授权。自动与人工两种模式分别验证冲突发生在接续前、接续后、又收到更新拒绝、跨两代及有效对照。

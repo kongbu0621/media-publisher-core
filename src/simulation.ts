@@ -4,7 +4,7 @@ import { digest } from '@kongbu0621/media-platform-specs'
 import { freeze, key, syncResult } from './contract.js'
 import type { PlannedTarget } from './contract.js'
 import { receipt, type Receipt } from './events.js'
-import { revision, settlement, type Adapter, type Delivery } from './execution.js'
+import { checkBorrow, revision, settlement, type Adapter, type Delivery } from './execution.js'
 import { bindReceiver } from './host.js'
 import { readBatch, type Sender } from './ports.js'
 import { SimulationStore } from './queue.js'
@@ -93,14 +93,14 @@ export class SimulatedPlatform implements Adapter, Sender {
       d.operationId, d.targetId, key(d), d.action.step, event, JSON.stringify(d))
   }
   async handoff(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
-    signal.throwIfAborted()
+    checkBorrow(signal)
     this.#store.write(() => this.#hit(d, null))
     await settlement(this.#options.accepted?.(d, bytes, signal), signal)
   }
   async perform(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
-    signal.throwIfAborted()
+    checkBorrow(signal)
     check(!syncResult(this.#options.offline?.()), 'OFFLINE')
-    signal.throwIfAborted()
+    checkBorrow(signal)
     const { platform, stableAccountId, targetId, operationId, action, contentDigest } = d
     const binding = { platform, stableAccountId, targetId, operationId, action }
     const final = action.step === 'FINAL_SUBMIT'
@@ -112,9 +112,9 @@ export class SimulatedPlatform implements Adapter, Sender {
       workId: final ? randomUUID() : null, visibility: final ? d.target.input.fields.visibility! : null,
       ...syncResult(this.#options.result?.(d))
     })
-    signal.throwIfAborted()
+    checkBorrow(signal)
     const lost = syncResult(this.#options.lost?.(d)) === true
-    signal.throwIfAborted()
+    checkBorrow(signal)
     this.#store.write(() => {
       this.#hit(d, e.eventId)
       this.#record(e, !lost)
@@ -123,9 +123,9 @@ export class SimulatedPlatform implements Adapter, Sender {
     if (lost) throw Error('RESPONSE_LOST')
   }
   async lookup(d: Delivery, signal: AbortSignal) {
-    signal.throwIfAborted()
+    checkBorrow(signal)
     check(!syncResult(this.#options.offline?.()), 'OFFLINE')
-    signal.throwIfAborted()
+    checkBorrow(signal)
     // A receipt may be independently valid yet belong to another subject.
     // Follow the original hit and check the full correlation before making
     // anything pending, under the same writer as the queue seal.

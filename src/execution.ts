@@ -10,7 +10,15 @@ import type { Claim, Original } from './ledger.js'
 // Nested simulation callbacks use this same signal before any async wrapping.
 type CloseWaits = Set<{ target: CloseWaits }>
 const controllers = new WeakMap<object, CloseWaits>()
-const owners = new WeakMap<AbortSignal, CloseWaits>()
+type Borrower = { readonly owner: CloseWaits; stopped: boolean }
+const borrowers = new WeakMap<AbortSignal, Borrower>()
+
+// Admission stops before the phase scheduler can dispatch an interrupt.
+// A standalone adapter invocation still honors the caller's abort reason.
+export function checkBorrow(signal: AbortSignal) {
+  signal.throwIfAborted()
+  if (borrowers.get(signal)?.stopped) throw new DOMException('This operation was aborted', 'AbortError')
+}
 
 function circular(owner: CloseWaits, target: CloseWaits): boolean {
   const pending = new Set([target])
@@ -23,7 +31,7 @@ function circular(owner: CloseWaits, target: CloseWaits): boolean {
 
 export function settlement<T>(value: T, signal: AbortSignal) {
   const target = value && typeof value === 'object' ? controllers.get(value) : undefined
-  const owner = target && owners.get(signal)
+  const owner = target && borrowers.get(signal)?.owner
   if (!owner || !target) return nativeSettlement(value)
   if (circular(owner, target)) {
     // The refused borrower may have been the only observer. Other callers
@@ -108,7 +116,7 @@ export function delivery(o: Original, operationId: string): Delivery {
 }
 
 export class Lifetime {
-  #stopped = false
+  readonly #borrower: Borrower
   readonly scope = new ResourceScope()
   readonly interrupt = new AbortController()
   readonly finished = Promise.withResolvers<void>()
@@ -122,27 +130,30 @@ export class Lifetime {
       owner = new Set()
       controllers.set(controllerClose, owner)
     }
-    owners.set(this.signal, owner)
+    this.#borrower = { owner, stopped: false }
+    borrowers.set(this.signal, this.#borrower)
   }
   get signal() { return this.interrupt.signal }
-  stop() {
+  stopAdmission() {
     // ResourceScope can defer its interrupt at the recursion boundary.
     // Stop admission now, leave abort and disposal to the phase scheduler.
-    this.#stopped = true
+    this.#borrower.stopped = true
+  }
+  stop() {
+    this.stopAdmission()
     return this.scope.close()
   }
   // Indirect waits hidden inside external promises remain the port's responsibility.
   settlement<T>(value: T) { return settlement(value, this.signal) }
   finish() {
-    owners.delete(this.signal)
+    borrowers.delete(this.signal)
     this.finished.resolve()
   }
   // Resolving a lazy method can synchronously initiate cancellation.
   // Recheck after resolving the callable and before it can start using
   // the resource. A disposer must still run even on an aborted signal.
   #borrow<T, A extends unknown[], R>(owner: T, method: (this: T, ...args: A) => R, ...args: A): R {
-    this.signal.throwIfAborted()
-    if (this.#stopped) throw new DOMException('This operation was aborted', 'AbortError')
+    checkBorrow(this.signal)
     return Reflect.apply(method, owner, args)
   }
   async material(media: Media, t: PlannedTarget, a: Action) {
@@ -150,17 +161,17 @@ export class Lifetime {
     // Snapshot once, before intent. Only these verified bytes can be passed on.
     for (const file of t.files) {
       if (t.input.mode === 'STAGED' && a.slot !== file.slot) continue
-      this.signal.throwIfAborted()
+      checkBorrow(this.signal)
       const reader = await this.scope.acquire('file-' + file.slot,
         () => this.settlement(this.#borrow(media, media.open, file, this.signal)),
         r => this.settlement(r.close()), 200)
-      this.signal.throwIfAborted()
+      checkBorrow(this.signal)
       const raw = await this.settlement(this.#borrow(reader, reader.read))
-      this.signal.throwIfAborted()
+      checkBorrow(this.signal)
       requireThat(raw instanceof Uint8Array, 'INVALID_MEDIA')
       requireThat(raw.byteLength === file.byteLength, 'MEDIA_CHANGED')
       const data = new Uint8Array(raw)
-      this.signal.throwIfAborted()
+      checkBorrow(this.signal)
       requireThat(data.length === file.byteLength &&
         createHash('sha256').update(data).digest('hex') === file.sha256, 'MEDIA_CHANGED')
       // Share only the already isolated whole-object snapshot. A part

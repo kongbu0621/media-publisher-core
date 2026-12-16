@@ -152,11 +152,13 @@ export class SimulatedHost implements Host {
   close() { try { this.#source.close() } finally { this.#host.close() } }
   access(_requestId: string, _purpose: 'READ' | 'STOP' | 'REPORT') { return true }
   #current(nonce: string) {
-    if (!this.#options.current) return this.#epoch
-    const reply = syncResult(this.#options.current(nonce))
+    const current = this.#options.current
+    if (current === undefined) return this.#epoch
+    const reply = syncResult(Reflect.apply(current, this.#options, [nonce]))
     requireThat(reply?.nonce === nonce && reply.active === true, 'HOST_UNAVAILABLE')
-    id(reply.epoch)
-    return reply.epoch
+    const epoch = reply.epoch
+    id(epoch)
+    return epoch
   }
   approve(plan: Plan, approval: Approval) {
     const c = command(approval.requestId, plan, approval)
@@ -330,7 +332,8 @@ export class SimulatedHost implements Host {
   }
 
   #sample(saved: { last: number }) {
-    const now = this.#options.clock ? syncResult(this.#options.clock()) : Date.now()
+    const clock = this.#options.clock
+    const now = clock === undefined ? Date.now() : syncResult(Reflect.apply(clock, this.#options, []))
     integer(now)
     requireThat(now >= saved.last && now >= this.#lastSample, 'CLOCK_ROLLBACK')
     this.#lastSample = now
@@ -356,7 +359,7 @@ export class SimulatedHost implements Host {
     const failures: unknown[] = []
     let local: string | undefined
     try {
-      this.#host.write(() => {
+      this.#host.decision(() => this.#lastSample, () => {
         const { c, epoch } = grant(this.#db, q.command.requestId)
         requireThat(c.payloadDigest === q.command.payloadDigest, 'HOST_CHANGED')
         this.#requireEpoch(q.nonce, epoch)

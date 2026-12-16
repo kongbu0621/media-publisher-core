@@ -8,7 +8,16 @@ type Role = 'host' | 'source' | 'receiver'
 
 type Queue = 'pending' | 'pauses'
 type QueueEdit = Queue | 'retain' | 'upgrade'
-type Seals = Record<Queue, string>
+type Seals = Record<Queue, string> & { clock?: number }
+
+// The clock belongs to host decisions alone. A stop or a receipt transfer
+// must neither bless a regressed clock nor depend on a working time source.
+function clockFloor(db: DatabaseSync) {
+  const rows = db.prepare('SELECT last FROM clock LIMIT 2').all()
+  const last = rows[0]?.last
+  check(rows.length === 1 && typeof last === 'number' && Number.isSafeInteger(last) && last >= 0, 'CLOCK_MISMATCH')
+  return last
+}
 
 // A commit ID alone can detect a restored file but not a missing row at
 // the current tip. Bind each simulator's outstanding obligations to that
@@ -23,16 +32,26 @@ function queueSeal(db: DatabaseSync, role: Role, kind: Queue) {
 }
 
 function baseline(db: DatabaseSync, role: Role): Seals {
-  return { pending: queueSeal(db, role, 'pending'), pauses: role === 'source' ? queueSeal(db, role, 'pauses') : '-' }
+  return {
+    pending: queueSeal(db, role, 'pending'), pauses: role === 'source' ? queueSeal(db, role, 'pauses') : '-',
+    ...(role === 'host' ? { clock: clockFloor(db) } : {})
+  }
 }
-function encode(seals: Seals) { return [randomUUID(), seals.pending, seals.pauses].join(':') }
+function encode(seals: Seals) {
+  const fields = [randomUUID(), seals.pending, seals.pauses]
+  if (seals.clock !== undefined) fields.push(String(seals.clock))
+  return fields.join(':')
+}
 function decode(stamp: string, role: Role): Seals {
   const fields = stamp.split(':')
-  const [, pending, pauses] = fields
+  const [, pending, pauses, time] = fields
   const valid = (v: string) => /^[0-9a-f]{64}$/.test(v)
-  check(fields.length === 3 && pending && valid(pending) && pauses &&
+  check((fields.length === 3 || (fields.length === 4 && role === 'host')) && pending && valid(pending) && pauses &&
     (role === 'source' ? valid(pauses) : pauses === '-'), 'INVALID_QUEUE_STAMP')
-  return { pending, pauses }
+  if (time === undefined) return { pending, pauses }
+  const clock = Number(time)
+  check(Number.isSafeInteger(clock) && clock >= 0 && String(clock) === time, 'INVALID_QUEUE_STAMP')
+  return { pending, pauses, clock }
 }
 function legacyStamp(value: string) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
@@ -103,6 +122,25 @@ export class SimulationStore {
   }
   snapshot<T>(read: (stamp: string) => T) { return this.#progress.snapshot(this.db, read) }
   progress() { return this.snapshot(stamp => stamp) }
+  // Only the authority sampling time may advance its independently witnessed
+  // floor. Carry the previous queue seal through this decision unchanged.
+  decision<T>(sampled: () => number, fn: () => T) {
+    check(this.#role === 'host')
+    return this.#progress.write(this.db, fn, previous => {
+      const seals = decode(previous, this.#role)
+      const saved = clockFloor(this.db)
+      check(seals.clock === undefined || seals.clock === saved, 'CLOCK_MISMATCH')
+      return {
+        // Enroll old three-field stamps even when time has not advanced.
+        upgrade: seals.clock === undefined, encode: () => encode(seals),
+        finish: () => {
+          const last = clockFloor(this.db)
+          check(last === sampled() && last >= saved, 'CLOCK_MISMATCH')
+          seals.clock = last
+        }
+      }
+    })
+  }
   retain<T>(events: readonly T[], insert: (e: T) => boolean) {
     let revision: ReturnType<typeof queueChange>
     this.#progress.write(this.db, () => {

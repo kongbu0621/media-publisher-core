@@ -1,4 +1,4 @@
-// Exercise a real alpha.2 through alpha.5 database, without reproducing its schema in the test.
+// Exercise a real alpha.2 through alpha.6 database, without reproducing its schema in the test.
 // Usage: node test/upgrade.mjs /path/to/built/prior
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -17,7 +17,8 @@ const here = fileURLToPath(new URL('../', import.meta.url))
 const version = JSON.parse(readFileSync(join(prior,'package.json'))).version
 const legacy = version === '0.1.0-alpha.2'
 const renumbered = version === '0.1.0-alpha.4'
-assert.ok(legacy || version === '0.1.0-alpha.3' || renumbered || version === '0.1.0-alpha.5')
+const aspect = version === '0.1.0-alpha.5' || version === '0.1.0-alpha.6'
+assert.ok(legacy || version === '0.1.0-alpha.3' || renumbered || aspect)
 const epoch = randomUUID()
 function worker(root, dir, mode) {
   const r = spawnSync(process.execPath, [join(root, 'test/worker.mjs'), dir, mode, epoch], {encoding:'utf8'})
@@ -75,7 +76,9 @@ for (const mode of ['received', 'before']) {
 // Alpha.3 admitted a report whose checked interval could not cover its
 // declared stream duration. Alpha.4 accepted inconsistent stream identities
 // for the same single-image cover. History must remain readable and stoppable.
-if (version === '0.1.0-alpha.3' || renumbered) {
+// Alpha.5 and alpha.6 accepted conflicting measured pixel ratios when
+// neither report provided display dimensions.
+if (!legacy) {
   const directory = mkdtempSync(join(tmpdir(), 'coverage-upgrade-'))
   try {
     const priorModule = name => import(pathToFileURL(join(prior, 'dist', name + '.js')))
@@ -83,16 +86,22 @@ if (version === '0.1.0-alpha.3' || renumbered) {
     const sim = await priorModule('simulation')
     const opts = { clock: () => 100, current: nonce => ({ nonce, epoch, active: true }) }
     const data = input()
-    if (renumbered) {
+    if (renumbered || aspect) {
       const [a, b] = data.targets
       const independent = structuredClone(b)
       const cap = independent.capabilities
       cap.stableAccountId = cap.account.scope.stableAccountId = 'other'
       data.targets.push(independent)
       b.cover = structuredClone(a.cover)
-      const { report } = b.cover
-      b.cover.primary = report.streamInventory[0].index = report.checkedStreams[0].index = 1
-      report.streamInventory[0].rotation = 180
+      if (aspect) {
+        for (const [t, pixelAspect] of [[a, '2:1'], [b, '3:1']]) {
+          Object.assign(t.cover.report.streamInventory[0], { pixelAspect, displayWidth: null, displayHeight: null })
+        }
+      } else {
+        const { report } = b.cover
+        b.cover.primary = report.streamInventory[0].index = report.checkedStreams[0].index = 1
+        report.streamInventory[0].rotation = 180
+      }
     } else {
       data.video.report.streamInventory[0].streamDuration =
         { source: 'duration_ts', unit: 's', numerator: '1', denominator: '1' }
@@ -109,14 +118,14 @@ if (version === '0.1.0-alpha.3' || renumbered) {
       origin.approve(plan, approval)
       writer.confirm('demo', plan, approval)
     } finally { await writer.close(); origin.close(); first.close() }
-    if (renumbered) assert.throws(() => createPlan(data), /CONFLICTING_COVER/)
+    if (renumbered || aspect) assert.throws(() => createPlan(data), /CONFLICTING_COVER/)
     else assert.equal(createPlan(data).state, 'BLOCKED')
     const adapter = new SimulatedPlatform(directory)
     const host = new SimulatedHost(directory, adapter, opts)
     const p = new Publisher({ directory, adapter, host, media })
     try {
       p.recover()
-      assert.throws(() => host.approve(plan, approval), renumbered ? /CONFLICTING_COVER/ : /UNAPPROVABLE_PLAN/)
+      assert.throws(() => host.approve(plan, approval), renumbered || aspect ? /CONFLICTING_COVER/ : /UNAPPROVABLE_PLAN/)
       const batch = p.confirm('demo', plan, approval)
       const disputed = batch.targets.filter(t => t.stableAccountId !== 'other')
       assert.equal(disputed.length, 2)
@@ -127,7 +136,7 @@ if (version === '0.1.0-alpha.3' || renumbered) {
         assert.equal(p.target(a.targetId).state, 'CANCELLED')
       }
       assert.equal(adapter.hits().length, 0)
-      if (renumbered) {
+      if (renumbered || aspect) {
         const other = batch.targets.find(t => t.stableAccountId === 'other')
         assert.equal(other.next, 'RUN')
         assert.equal((await p.run(other.targetId, other.version)).target.verified, true)

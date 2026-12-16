@@ -1,6 +1,6 @@
 # media-publisher-core
 
-**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.6**
+**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.7**
 
 把审阅过的计划拆成独立目标，在本机 SQLite 保存每次提交、撤销、平台回执和恢复依据。重启后能区分已发布、仍在审核、已停止后续步骤和结果未知。内置适配器只模拟本机接收，不连接真实平台。
 
@@ -28,8 +28,8 @@
 
 使用 Node.js 24 和 npm。将下列三个同级依赖按顺序放在本仓的相邻同名目录，在各自目录先运行 `npm ci` 和 `npm run build`。精确版本与验证基线如下。
 
-- [media-quality-core 0.1.0-alpha.5](https://github.com/kongbu0621/media-quality-core/tree/de724bb73434abbfcc19f078af69a6a178393ad3) 提供公开的媒体证据验证接口。
-- [media-platform-specs 0.1.0-alpha.5](https://github.com/kongbu0621/media-platform-specs/tree/a68d39ec7802afa2e30781d110ce08c22253038b) 提供规范摘要和平台判定。
+- [media-quality-core 0.1.0-alpha.6](https://github.com/kongbu0621/media-quality-core/tree/3f66f758788d1006deec79f2804402ee56f17de0) 提供公开的媒体证据验证接口。
+- [media-platform-specs 0.1.0-alpha.6](https://github.com/kongbu0621/media-platform-specs/tree/7d81085bcadfc56cc5aba59eaaeb0e5073e98cc7) 提供规范摘要和平台判定。
 - [async-resource-scope 0.1.0](https://github.com/kongbu0621/async-resource-scope/tree/a06e45c1c072e12dc1f167d5967d57e3e6beb360) 管理每次运行的中断、借用与清理。
 
 在本仓运行以下命令。
@@ -49,7 +49,7 @@ npm pack
 独立使用时在四个已构建仓库分别运行 `npm pack`，将产出的四个包放在消费项目目录，执行以下命令。三个运行时 peer 均用准确版本，示例无需账号。
 
 ```sh
-npm install ./kongbu0621-media-quality-core-0.1.0-alpha.5.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.5.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.6.tgz
+npm install ./kongbu0621-media-quality-core-0.1.0-alpha.6.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.6.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.7.tgz
 node node_modules/@kongbu0621/media-publisher-core/examples/local.mjs
 ```
 
@@ -114,3 +114,7 @@ export function checkSelections(verifiedCovers) {
 ## alpha.6 恢复与批次
 
 模拟接收端核对原交付正文，再决定是否把回执送回待处理队列。引擎提交前比对整段回执历史，包括不改变当前显示结果、但可能阻止接续的观察。同步队列接口须返回连续的原生数组，离线时请抛错。返回 `{ items: [] }` 会使同步失败，修复后调用 `recover()`。请勿在结果未知时再次提交。读取器停止后不再发起新的借用，先前取得的资源仍按阶段释放。详见[端口约定](docs/API.md)和[验收](docs/ACCEPTANCE.md)。
+
+## alpha.7 升级注意事项
+
+先停止旧进程，成套备份引擎、模拟端和独立进度库，再一起升级。宿主登记时钟下限后，旧版不能继续使用该进度格式。请勿在同一目录混用两版或单独恢复时钟。既有命令仍可查阅和停止，互相矛盾的像素比例或接续证据会阻止相关写动作。详见[迁移说明](docs/DATABASE.md)与[验收记录](docs/ACCEPTANCE.md)。

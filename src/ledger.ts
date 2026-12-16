@@ -7,7 +7,7 @@ import { digest } from '@kongbu0621/media-platform-specs'
 import { freeze, id, integer, key, Refusal, requireThat, verifyCommand } from './contract.js'
 import type { Action, Command, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
 import type { Receipt } from './events.js'
-import { issued, nextAction, project, stoppedState, stopping, transferable } from './state.js'
+import { issued, negative, nextAction, project, releaseConflict, stoppedState, stopping, transferable } from './state.js'
 import { all, chainSchema, change, check, Continuity, database, directory, one, scopedChange, transaction } from './sqlite.js'
 
 export { issued }
@@ -101,7 +101,7 @@ export interface Batch {
   matched: number
 }
 export interface RecordSet { command: Command; batchId: string | null; ids: string[] }
-export interface Original { state: TargetState; command: Command; target: PlannedTarget; observations: Receipt[] }
+export interface Original { state: TargetState; command: Command; target: PlannedTarget; observations: Receipt[]; releaseConflict: boolean }
 export interface Claim { id: string; op: string; token: string; term: string; version: number }
 
 export function version(v: number, room = 0) {
@@ -293,7 +293,11 @@ function verifyFacts(db: DatabaseSync, t: TargetState, target: PlannedTarget, le
     const e = byEvent.get(fact.event)
     check(e && e.operationId === fact.op && e.status === fact.status, 'MISSING_OBSERVATION')
   }
-  return history
+  // This derived veto never changes a saved target or its historical seal.
+  const op = issued(t)
+  const denial = op && !op.permit && negative(op.status) &&
+    outcomes.find(f => f.op === op.operationId && f.event && negative(f.status))
+  return { observations: history, releaseConflict: !!denial && !!denial.event && releaseConflict(history, denial.op, denial.event) }
 }
 
 export function original(db: DatabaseSync, targetId: string, read?: ReadCommand, legacy = false): Original {
@@ -317,8 +321,7 @@ export function original(db: DatabaseSync, targetId: string, read?: ReadCommand,
   }
   if (!t.operations.length && !t.stopped)
     check(t.state === (target.input.mode === 'MANUAL' ? 'HANDOFF_PENDING' : 'QUEUED'), 'STATE_MISMATCH')
-  const history = verifyFacts(db, t, target, legacy)
-  return { state: t, command: r.command, target, observations: history }
+  return { state: t, command: r.command, target, ...verifyFacts(db, t, target, legacy) }
 }
 
 export function view(db: DatabaseSync, o: Original): TargetView {

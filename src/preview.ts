@@ -1,3 +1,4 @@
+import { imagePixelAspect } from '@kongbu0621/media-quality-core/evidence'
 import { digest, evaluate, evaluateVerified, exampleCapabilities, exampleProfiles } from '@kongbu0621/media-platform-specs'
 import type { Asset, Capabilities, Decision, Fields, Profile } from '@kongbu0621/media-platform-specs'
 
@@ -195,6 +196,7 @@ export function coverContext({ sha256, report }: Asset) {
 export function coverConflicts(covers: readonly Asset[]) {
   const conflicts = new Set<string>()
   const directions = new Map<string, string>()
+  const aspects = new Map<string, string>()
   for (const cover of covers) {
     const { primary, report } = cover
     const context = coverContext(cover)
@@ -203,6 +205,13 @@ export function coverConflicts(covers: readonly Asset[]) {
     const value = digest([primary, stream.rotation ?? null, stream.displayWidth, stream.displayHeight])
     if (directions.has(context) && directions.get(context) !== value) conflicts.add(context)
     directions.set(context, value)
+    // An unknown ratio cannot erase another selection's known measurement.
+    // Exact equivalence and normalization belong to the evidence producer.
+    const aspect = imagePixelAspect(stream.pixelAspect ?? null)
+    if (aspect !== null) {
+      if (aspects.has(context) && aspects.get(context) !== aspect) conflicts.add(context)
+      aspects.set(context, aspect)
+    }
   }
   return conflicts
 }

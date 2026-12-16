@@ -53,7 +53,8 @@ export function transferable(old: Original, target: PlannedTarget, video: string
   const replaced = target.files[1] && old.target.files[1] &&
     target.files[1].sha256 !== old.target.files[1].sha256
   const reusable = replaced ? t.objects.filter(obj => obj.action.slot !== 2) : t.objects
-  requireThat(t.stopped && key(t) === key(target) && !t.disputed && video === old.command.plan.video.sha256 &&
+  requireThat(t.stopped && key(t) === key(target) && !t.disputed && !old.releaseConflict &&
+    video === old.command.plan.video.sha256 &&
     ['CANCELLED', 'NOT_SENT', 'REJECTED', 'UPLOADED', 'DRAFTED'].includes(t.state) &&
     !t.operations.some(op => op.action.step === 'HANDOFF') &&
     (!t.objects.length || digest(target.input.profile.selector) === digest(old.target.input.profile.selector)) &&
@@ -107,11 +108,25 @@ function negativeOrder(e: Receipt, old: Receipt | null, history: Evidence): Orde
   if (old?.object && confirmation && older(e, confirmation) &&
     digest(old.object) === digest(confirmation.object)) return 'old'
   if (history.remote) return 'dispute'
-  if (old?.status === 'UNKNOWN') {
+  // A local NOT_SENT has no selected receipt. Earlier inconclusive
+  // polls are still evidence when the first platform denial arrives.
+  if (old?.status === 'UNKNOWN' || !old) {
     return !history.unknown || older(history.unknown, e) ? 'advance' : 'dispute'
   }
-  if (!old) return 'advance'
   return negative(old.status) ? progression(old, e) : 'dispute'
+}
+
+// Older ledgers could select a stale denial after local NOT_SENT. Recheck
+// only the denial that first replaced that local fact. A subsequent receipt
+// cannot retroactively justify a transfer made under conflicting evidence.
+export function releaseConflict(history: Receipt[], op: string, denial: string) {
+  let facts: Evidence = {}
+  for (const e of history) {
+    if (e.operationId !== op) continue
+    if (e.eventId === denial) return negativeOrder(e, null, facts) === 'dispute'
+    facts = include(facts, e)
+  }
+  return true
 }
 
 // Compare revisions only between actual outcomes. A stale positive still
