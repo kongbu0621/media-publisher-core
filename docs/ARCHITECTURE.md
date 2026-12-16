@@ -1,8 +1,14 @@
 # media-publisher-core · 架构
 
-**按目标可靠提交与结果核对**　｜　v0.1 设计修订，待实现和验证
+**按目标可靠提交与结果核对**　｜　v0.1 · P0b，见[产品验收](ACCEPTANCE.md)
 
 单控制器写本机 SQLite。使用 media-platform-specs 复核字段和能力，使用 async-resource-scope 清理单次运行资源。引擎只接收版本化的事实、只读素材引用及受信宿主端口，不依赖 UI 或检测器实现。
+
+## 实现结构
+
+入口 `src/index.ts` 保持本地预演。正式子路径 `/engine` 将 `plan` 同时导出为 `createPlan`。`contract.ts` 固定批准的输入，`ledger.ts` 独占执行事实与转移，`events.ts` 处理归属和争议，`execution.ts` 管理借用及交付，`engine.ts` 串联同步决定与异步调用。`host.ts` 与 `simulation.ts` 的模拟实现只作为可替换的本地端口。表结构和重新启动流程见[数据库说明](DATABASE.md)。
+
+每个运行实例独占一个 ResourceScope。阶段 0 触发中断，阶段 100 等待使用者，阶段 200 释放读者。清理由任务外部等待，控制器在所有清理结果记账后释放独占锁。若借用者或清理器试图等待自身控制器关闭，立即拒绝该循环等待。适配器调用发生在宿主和执行库的短事务均结束之后，许可只由本次调用消费。
 
 ## 调用合同
 
