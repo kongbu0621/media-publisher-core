@@ -53,7 +53,21 @@ const mutations = [
   ['sqlite', 'this.#align(db) === next', 'true', 'continuity', 'busy witness'],
   ['engine', 'replies <= 1', 'true', 'continuity', 'swallowed duplicate'],
   ['engine', 'access(this.#host, request, purpose);', 'this.#deciding = false; access(this.#host, request, purpose);', 'continuity', 'access reentry'],
-  ['events', "if (old.status !== 'UNKNOWN')", "if (old.workId !== e.workId) return 'dispute'; if (old.status !== 'UNKNOWN')", 'continuity', 'compatible UNKNOWN']
+  ['events', "if (old.status !== 'UNKNOWN')", "if (old.workId !== e.workId) return 'dispute'; if (old.status !== 'UNKNOWN')", 'continuity', 'compatible UNKNOWN'],
+  ['events', '(old && !older(e, old))', 'false', 'ordering', 'negative first'],
+  ['events', 'old && !older(e, old)', 'old', 'ordering', 'strictly newer negative'],
+  ['host', 'present(destination, e)', 'true', 'ordering', 'recheck destination'],
+  ['host', 'proof?.seal === revocationDigest(c, rows)', 'true', 'ordering', 'original target subject'],
+  ['host', ' UNION SELECT request FROM revocation_seals WHERE pending=1', '', 'ordering', 'original target missing'],
+  ['host', 'const revoked = checkedRevocations(this.#db, c)', 'const revoked = revocations(this.#db, c)', 'ordering', 'original target pending'],
+  ['sqlite', 'changes(db) === before + direct', 'true', 'ordering', 'one acknowledgment|another subject cannot erase'],
+  ['engine', 'if (original(this.#store.db, id).state.stopped)', 'if (false)', 'ordering', 'committed stop interrupts'],
+  ['engine', 'if (original(this.#store.db, id).state.stopped)', 'if (true)', 'ordering', 'uncommitted stop'],
+  ['engine', 'syncResult(this.#host.synchronize());', 'this.#host.synchronize();', 'ordering', 'asynchronous host synchronize'],
+  ['engine', 'syncResult(result);', 'void result;', 'ordering', 'unfinished host'],
+  ['host', 'syncResult(acknowledge());', 'acknowledge();', 'ordering', 'async acknowledgement.*sender'],
+  ['execution', 'syncResult(adapter.checkIdentity(t))', 'adapter.checkIdentity(t)', 'ordering', 'thenable identity'],
+  ['engine', 'if (life.operationId !== null)', 'if (pending || owner)', 'ordering', 'lookup records.*throw']
 ]
 const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
 try {

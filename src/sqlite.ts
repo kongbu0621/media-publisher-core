@@ -16,6 +16,22 @@ export function all<T>(db: DatabaseSync, sql: string, ...params: SQLInputValue[]
 export function change(db: DatabaseSync, sql: string, ...params: SQLInputValue[]) {
   check(db.prepare(sql).run(...params).changes === 1, 'WRITE_NOT_CONFIRMED')
 }
+function changes(db: DatabaseSync) {
+  return one<{ n: number }>(db, 'SELECT total_changes() AS n')!.n
+}
+
+// sqlite3_changes excludes trigger side effects. An acknowledgement
+// must affect exactly the named record, including any nested writes.
+export function scopedChange(db: DatabaseSync, sql: string, ...params: SQLInputValue[]) {
+  const before = changes(db)
+  const direct = Number(db.prepare(sql).run(...params).changes)
+  check(changes(db) === before + direct, 'ACK_SCOPE')
+  return direct
+}
+export function isolatedChange(db: DatabaseSync, sql: string, ...params: SQLInputValue[]) {
+  check(scopedChange(db, sql, ...params) === 1, 'WRITE_NOT_CONFIRMED')
+}
+
 export function transaction<T>(db: DatabaseSync, body: () => T, read = false): T {
   db.exec(read ? 'BEGIN' : 'BEGIN IMMEDIATE')
   try {
@@ -101,12 +117,11 @@ export class Continuity {
   }
   write<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T): T {
     const previous = this.#align(db)
-    const changes = () => one<{ n: number }>(db, 'SELECT total_changes() AS n')!.n
     let next = previous
     const result = transaction(db, () => {
-      const before = changes()
+      const before = changes(db)
       const value = fn(db)
-      if (changes() !== before) {
+      if (changes(db) !== before) {
         next = randomUUID()
         change(db, 'UPDATE continuity SET previous=current,current=? WHERE singleton=1 AND current=?', next, previous)
         check(one(db, 'SELECT 1 FROM continuity WHERE singleton=1 AND current=? AND previous=?',

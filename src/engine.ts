@@ -3,13 +3,13 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { CleanupReport } from '@kongbu0621/async-resource-scope'
-import { command, copy, exact, freeze, id, integer, key, requireThat } from './contract.js'
+import { command, copy, exact, freeze, id, integer, key, requireThat, syncResult } from './contract.js'
 import type { Approval, Command, Plan, PlannedTarget, TargetKey } from './contract.js'
 import {
   batch, canAttest, claim, expect, forget, issued, Ledger, original, owns, permit,
   register, save, settle, stop, stored, verifyClaim, view
 } from './ledger.js'
-import type { Claim, ManualReport, Original, TargetView } from './ledger.js'
+import type { Claim, ManualReport, Original, TargetState, TargetView } from './ledger.js'
 import { checkAdapter, checkEvidence, delivery, Lifetime, objectsValid } from './execution.js'
 import type { Adapter, Media } from './execution.js'
 import { observe, receipt } from './events.js'
@@ -36,7 +36,7 @@ export interface Execution { target: TargetView; cleanup: CleanupReport }
 
 function access(host: Pick<Host, 'access'>, request: string, purpose: 'READ' | 'STOP' | 'REPORT') {
   id(request)
-  requireThat(host.access(request, purpose) === true, 'ACCESS_DENIED')
+  requireThat(syncResult(host.access(request, purpose)) === true, 'ACCESS_DENIED')
 }
 export function inspect(directory: string, requestId: string, host: Pick<Host, 'access'>) {
   access(host, requestId, 'READ')
@@ -90,12 +90,12 @@ export class Publisher {
     check(!this.#syncing && !this.#deciding, 'REENTRANT_SYNC')
     this.#syncing = true
     try {
-      for (const w of this.#host.withdrawals()) this.#stopWithdrawal(w)
-      this.#host.synchronize()
-      for (const raw of this.#host.inbox()) {
+      for (const w of syncResult(this.#host.withdrawals())) this.#stopWithdrawal(w)
+      syncResult(this.#host.synchronize())
+      for (const raw of syncResult(this.#host.inbox())) {
         const e = receipt(raw)
-        check(this.#host.verify(e) === true, 'UNVERIFIED_INBOX')
-        if (this.#store.write(db => observe(db, e))) this.#host.acknowledge(e)
+        check(syncResult(this.#host.verify(e)) === true, 'UNVERIFIED_INBOX')
+        if (this.#store.write(db => observe(db, e))) syncResult(this.#host.acknowledge(e))
       }
     } catch (error) {
       this.#store.term = undefined
@@ -147,10 +147,7 @@ export class Publisher {
         committed?.(result)
         complete = true
       })
-      if (returned instanceof Promise) {
-        // An async host cannot keep the local decision serialized.
-        void returned.catch(() => undefined)
-      }
+      syncResult(returned, 'NO_REPLY')
       requireThat(replies <= 1, 'INVALID_REPLY')
       requireThat(returned === undefined && complete, 'NO_REPLY')
       this.#store.ready(term)
@@ -171,15 +168,43 @@ export class Publisher {
     const claim = this.#active.get(id)?.claim
     return claim && claim.term === this.#store.term ? claim : undefined
   }
+  #commitStop(select: (db: DatabaseSync) => { t: TargetState; expected: number } | undefined) {
+    let id: string | undefined
+    try {
+      const stopped = this.#store.write(db => {
+        const selected = select(db)
+        if (!selected) return
+        const { t, expected } = selected
+        stop(db, t, expected, this.#holder(t.targetId))
+        id = t.targetId
+        return original(db, id).state.stop!
+      })
+      if (id) this.#interrupt(id)
+      return stopped
+    } catch (error) {
+      // A failed witness can follow a successful execution commit.
+      // Interrupt only if the durable stop survived the transaction.
+      if (id && this.#active.has(id) && !this.#store.db.isTransaction) {
+        try {
+          if (original(this.#store.db, id).state.stopped) this.#interrupt(id)
+        } catch (readback) {
+          throw new AggregateError([error, readback], 'STOP_UNCONFIRMED')
+        }
+      }
+      throw error
+    }
+  }
   cancel(targetId: string, expected: number) {
     this.#open()
     this.#load(targetId, 'STOP')
-    const stopped = this.#store.write(db => {
-      stop(db, original(db, targetId).state, expected, this.#holder(targetId))
-      return original(db, targetId).state.stop!
-    })
-    this.#interrupt(targetId)
-    return freeze(stopped)
+    return freeze(this.#commitStop(db => ({ t: original(db, targetId).state, expected }))!)
+  }
+  #stopReply(result: void) {
+    try { syncResult(result) }
+    catch (error) {
+      this.#store.term = undefined
+      throw error
+    }
   }
   withdraw(requestId: string, plan: Plan, approval: Approval, subject: TargetKey) {
     this.#open()
@@ -187,7 +212,7 @@ export class Publisher {
     const c = command(requestId, plan, approval)
     const chosen = freeze({ platform: subject.platform, stableAccountId: subject.stableAccountId })
     requireThat(c.plan.targets.some(t => key(t) === key(chosen)), 'WRONG_SUBJECT')
-    this.#host.withdraw(c, chosen)
+    this.#stopReply(this.#host.withdraw(c, chosen))
     this.#stopWithdrawal({ command: c, subject: chosen })
   }
   #stopWithdrawal(w: Withdrawal) {
@@ -195,16 +220,14 @@ export class Publisher {
     const c = command(requestId, plan, approval)
     const index = c.plan.targets.findIndex(t => key(t) === key(w.subject))
     requireThat(index >= 0, 'WRONG_SUBJECT')
-    const stopped = this.#store.write(db => {
+    this.#commitStop(db => {
       const r = register(db, c, true)
       if (!r.batchId) return
       const t = original(db, r.ids[index]!).state
       check(key(t) === key(w.subject))
-      stop(db, t, t.version, this.#holder(t.targetId))
-      return t.targetId
+      return { t, expected: t.version }
     })
-    if (stopped) this.#interrupt(stopped)
-    this.#host.confirmStop(w)
+    this.#stopReply(this.#host.confirmStop(w))
   }
   reportManual(targetId: string, report: ManualReport) {
     this.#open()
@@ -319,7 +342,9 @@ export class Publisher {
       try { await pending } catch (error) { errors.push(error) }
     }
     const owner = life.claim
-    if (pending || owner) {
+    // A lookup can durably stage a receipt and then throw before it
+    // returns a Promise. Drain by operation, independent of error timing.
+    if (life.operationId !== null) {
       try { this.#drain() } catch (error) { errors.push(error) }
     }
     if (!manual && owner) this.#finish(owner)

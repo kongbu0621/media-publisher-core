@@ -93,8 +93,14 @@ function ordering(op: Operation, e: Receipt, history: Receipt[]): Order {
   if (negative(e.status)) return negativeOrder(e, old, history)
 
   if (e.status === 'UNKNOWN') {
-    if (e.workId && negative(op.status)) return 'dispute'
-    if (!old) return negative(op.status) ? 'old' : 'advance'
+    if (negative(op.status)) {
+      // The negative may already have enabled a successor. It must
+      // outrank this poll regardless of which event arrived first.
+      // A local non-delivery attestation has no remote revision.
+      if (e.workId || (old && !older(e, old))) return 'dispute'
+      return 'old'
+    }
+    if (!old) return 'advance'
     if (old.status !== 'UNKNOWN') return 'old'
     // Missing identifiers on a poll do not contradict more complete
     // evidence. The history check above still rejects distinct works.

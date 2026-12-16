@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
-import { freeze, key } from './contract.js'
+import { freeze, key, syncResult } from './contract.js'
 import type { PlannedTarget } from './contract.js'
 import { receipt, type Receipt } from './events.js'
 import { revision, type Adapter, type Delivery } from './execution.js'
 import type { Sender } from './host.js'
-import { all, change, check, database, directory, one, transaction } from './sqlite.js'
+import { all, check, database, directory, isolatedChange, one, transaction } from './sqlite.js'
 export { SimulatedHost } from './host.js'
 export type { HostOptions } from './host.js'
 
@@ -45,25 +45,25 @@ export class SimulatedPlatform implements Adapter, Sender {
       .map(r => freeze(JSON.parse(r.data) as Delivery))
   }
   #record(e: Receipt, pending: boolean) {
-    change(this.#db, 'INSERT INTO events VALUES(?,?,?,?)', e.eventId, JSON.stringify(e), digest(e), Number(pending))
-    check(this.verify(e))
+    isolatedChange(this.#db, 'INSERT INTO events VALUES(?,?,?,?)', e.eventId, JSON.stringify(e), digest(e), Number(pending))
+    check(syncResult(this.verify(e)) === true)
   }
   emit(raw: Receipt) {
     const e = receipt(raw)
     transaction(this.#db, () => this.#record(e, true))
   }
   #hit(d: Delivery, event: string | null) {
-    change(this.#db, 'INSERT INTO hits(op,id,subject,step,event,data) VALUES(?,?,?,?,?,?)',
+    isolatedChange(this.#db, 'INSERT INTO hits(op,id,subject,step,event,data) VALUES(?,?,?,?,?,?)',
       d.operationId, d.targetId, key(d), d.action.step, event, JSON.stringify(d))
   }
   async handoff(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
     signal.throwIfAborted()
-    this.#hit(d, null)
+    transaction(this.#db, () => this.#hit(d, null))
     await this.#options.accepted?.(d, bytes, signal)
   }
   async perform(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
     signal.throwIfAborted()
-    check(!this.#options.offline?.(), 'OFFLINE')
+    check(!syncResult(this.#options.offline?.()), 'OFFLINE')
     const { platform, stableAccountId, targetId, operationId, action, contentDigest } = d
     const binding = { platform, stableAccountId, targetId, operationId, action }
     const final = action.step === 'FINAL_SUBMIT'
@@ -73,9 +73,9 @@ export class SimulatedPlatform implements Adapter, Sender {
       status: final ? 'PUBLISHED' : action.step === 'DRAFT' ? 'DRAFTED' : 'UPLOADED',
       object: final ? null : { ...binding, contentDigest, remoteId: randomUUID(), expiresAt: Number.MAX_SAFE_INTEGER },
       workId: final ? randomUUID() : null, visibility: final ? d.target.input.fields.visibility! : null,
-      ...this.#options.result?.(d)
+      ...syncResult(this.#options.result?.(d))
     })
-    const lost = this.#options.lost?.(d) === true
+    const lost = syncResult(this.#options.lost?.(d)) === true
     transaction(this.#db, () => {
       this.#hit(d, e.eventId)
       this.#record(e, !lost)
@@ -85,11 +85,13 @@ export class SimulatedPlatform implements Adapter, Sender {
   }
   async lookup(d: Delivery, signal: AbortSignal) {
     signal.throwIfAborted()
-    check(!this.#options.offline?.(), 'OFFLINE')
+    check(!syncResult(this.#options.offline?.()), 'OFFLINE')
     const row = one<{ event: string | null }>(this.#db,
       'SELECT event FROM hits WHERE op=? AND id=? AND subject=? AND step=?',
       d.operationId, d.targetId, key(d), d.action.step)
-    if (row?.event) change(this.#db, 'UPDATE events SET pending=1 WHERE event=?', row.event)
+    const event = row?.event
+    if (event) transaction(this.#db, () =>
+      isolatedChange(this.#db, 'UPDATE events SET pending=1 WHERE event=?', event))
   }
   pending() {
     return all<EventRow>(this.#db, 'SELECT * FROM events WHERE pending=1 ORDER BY rowid').map(decode)
@@ -99,8 +101,10 @@ export class SimulatedPlatform implements Adapter, Sender {
     return !!row && digest(e) === digest(decode(row))
   }
   acknowledge(e: Receipt) {
-    check(this.verify(e))
-    change(this.#db, 'UPDATE events SET pending=0 WHERE event=? AND pending=1', e.eventId)
-    check(one(this.#db, 'SELECT 1 FROM events WHERE event=? AND pending=0', e.eventId))
+    transaction(this.#db, () => {
+      check(syncResult(this.verify(e)) === true)
+      isolatedChange(this.#db, 'UPDATE events SET pending=0 WHERE event=? AND pending=1', e.eventId)
+      check(one(this.#db, 'SELECT 1 FROM events WHERE event=? AND pending=0', e.eventId))
+    })
   }
 }

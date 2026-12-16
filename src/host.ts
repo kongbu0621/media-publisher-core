@@ -3,10 +3,10 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
-import { command, freeze, id, integer, key, requireThat, verifyCommand } from './contract.js'
+import { command, freeze, id, integer, key, requireThat, syncResult, verifyCommand } from './contract.js'
 import type { Approval, Command, Plan, TargetKey } from './contract.js'
 import { receipt, type Receipt } from './events.js'
-import { all, change, check, database, directory, one, transaction } from './sqlite.js'
+import { all, check, database, directory, isolatedChange, one, scopedChange, transaction } from './sqlite.js'
 
 export type Checkpoint = 'REGISTER' | 'CLAIM' | 'PERMIT' | 'DELIVER' | 'HANDOFF' | 'DISPLAY' | 'LOOKUP'
 export interface Challenge {
@@ -58,6 +58,40 @@ function grant(db: DatabaseSync, request: string) {
   verifyCommand(db, row.binding, c)
   return { c, epoch: row.epoch }
 }
+// Keep the immutable grant separate from the mutable set of revocations.
+// A moved, dropped or prematurely acknowledged row must not revoke the
+// wrong subject or restore a prior authorization.
+function hasSeals(db: DatabaseSync) {
+  return !!one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revocation_seals'")
+}
+function revocations(db: DatabaseSync, c: Command) {
+  return all<{ subject: string; pending: number }>(db,
+    'SELECT subject,pending FROM revoked WHERE request=? ORDER BY subject', c.requestId)
+}
+function revocationDigest(c: Command, rows: ReturnType<typeof revocations>) {
+  return digest([c.payloadDigest, rows.map(r => [r.subject, r.pending])])
+}
+function checkedRevocations(db: DatabaseSync, c: Command) {
+  const rows = revocations(db, c)
+  const proof = hasSeals(db) ? one<{ seal: string; pending: number }>(db,
+    'SELECT seal,pending FROM revocation_seals WHERE request=?', c.requestId) : undefined
+  check(rows.length ? proof?.seal === revocationDigest(c, rows) &&
+    proof.pending === Number(rows.some(row => row.pending)) : !proof, 'REVOCATION_MISMATCH')
+  return rows
+}
+function sealRevocations(db: DatabaseSync, c: Command) {
+  // Create on the first write only. Never synthesize seals from
+  // unverified old rows. checkedRevocations must precede the change.
+  db.exec(`CREATE TABLE IF NOT EXISTS revocation_seals(
+    request TEXT PRIMARY KEY REFERENCES grants(request), seal TEXT NOT NULL,
+    pending INTEGER NOT NULL CHECK(pending IN (0,1))) STRICT`)
+  const rows = revocations(db, c)
+  isolatedChange(db, `INSERT INTO revocation_seals VALUES(?,?,?)
+    ON CONFLICT(request) DO UPDATE SET seal=excluded.seal,pending=excluded.pending`,
+    c.requestId, revocationDigest(c, rows), Number(rows.some(row => row.pending)))
+  checkedRevocations(db, c)
+}
+
 function pending(db: DatabaseSync) {
   return all<{ event: string; data: string; seal: string }>(db, 'SELECT * FROM inbox ORDER BY rowid').map(row => {
     const e = receipt(JSON.parse(row.data))
@@ -71,14 +105,23 @@ function present(db: DatabaseSync, e: Receipt) {
 }
 function keep(db: DatabaseSync, e: Receipt) {
   transaction(db, () => {
-    if (!present(db, e)) change(db, 'INSERT INTO inbox VALUES(?,?,?)', e.eventId, JSON.stringify(e), digest(e))
+    if (!present(db, e)) isolatedChange(db, 'INSERT INTO inbox VALUES(?,?,?)', e.eventId, JSON.stringify(e), digest(e))
     check(present(db, e), 'INBOX_NOT_SAVED')
+  })
+}
+// The destination has already committed. Hold its local writer while
+// verifying the exact copy and acknowledging only that upstream event.
+// A crash before the ack leaves both durable copies available for replay.
+function handover(destination: DatabaseSync, e: Receipt, acknowledge: () => void) {
+  transaction(destination, () => {
+    check(present(destination, e), 'INBOX_NOT_SAVED')
+    syncResult(acknowledge())
   })
 }
 function remove(db: DatabaseSync, e: Receipt) {
   transaction(db, () => {
     check(present(db, e))
-    change(db, 'DELETE FROM inbox WHERE event=? AND seal=?', e.eventId, digest(e))
+    isolatedChange(db, 'DELETE FROM inbox WHERE event=? AND seal=?', e.eventId, digest(e))
     check(!one(db, 'SELECT 1 FROM inbox WHERE event=?', e.eventId), 'ACK_FAILURE')
   })
 }
@@ -116,7 +159,7 @@ export class SimulatedHost implements Host {
   access(_requestId: string, _purpose: 'READ' | 'STOP' | 'REPORT') { return true }
   #current(nonce: string) {
     if (!this.#options.current) return this.#epoch
-    const reply = this.#options.current(nonce)
+    const reply = syncResult(this.#options.current(nonce))
     requireThat(reply?.nonce === nonce && reply.active === true, 'HOST_UNAVAILABLE')
     id(reply.epoch)
     return reply.epoch
@@ -127,7 +170,7 @@ export class SimulatedHost implements Host {
       const epoch = this.#current(randomUUID())
       const seal = digest([c, epoch])
       if (!one(this.#db, 'SELECT 1 FROM grants WHERE request=?', c.requestId))
-        change(this.#db, 'INSERT INTO grants VALUES(?,?,?,?,?)', c.requestId, c.approval.approvalId, JSON.stringify(c), seal, epoch)
+        isolatedChange(this.#db, 'INSERT INTO grants VALUES(?,?,?,?,?)', c.requestId, c.approval.approvalId, JSON.stringify(c), seal, epoch)
       const saved = grant(this.#db, c.requestId)
       requireThat(saved.epoch === epoch && saved.c.payloadDigest === c.payloadDigest, 'ID_CONFLICT')
     })
@@ -147,7 +190,7 @@ export class SimulatedHost implements Host {
     const failures: unknown[] = []
     try {
       transaction(this.#source, () => {
-        this.#source.prepare('INSERT OR IGNORE INTO pauses VALUES(?)').run(identity)
+        scopedChange(this.#source, 'INSERT OR IGNORE INTO pauses VALUES(?)', identity)
         check(one(this.#source, 'SELECT 1 FROM pauses WHERE identity=?', identity), 'PAUSE_NOT_SAVED')
       })
       this.#blocked.delete(identity)
@@ -157,10 +200,12 @@ export class SimulatedHost implements Host {
     try {
       transaction(this.#db, () => {
         verify()
-        change(this.#db, `INSERT INTO revoked VALUES(?,?,?) ON CONFLICT(request,subject)
+        checkedRevocations(this.#db, c)
+        isolatedChange(this.#db, `INSERT INTO revoked VALUES(?,?,?) ON CONFLICT(request,subject)
           DO UPDATE SET pending=max(pending,excluded.pending)`, c.requestId, k, Number(withdraw))
         const row = one<{ pending: number }>(this.#db, 'SELECT pending FROM revoked WHERE request=? AND subject=?', c.requestId, k)
         check(row && (!withdraw || row.pending === 1), 'REVOCATION_NOT_SAVED')
+        sealRevocations(this.#db, c)
       })
     } catch (error) {
       if (failures.length) throw new AggregateError([...failures, error], 'REVOCATION_FAILED')
@@ -170,7 +215,7 @@ export class SimulatedHost implements Host {
     // Only a completed withdrawal also satisfies a plain revocation.
     const plain = digest([c.payloadDigest, k, false])
     transaction(this.#source, () => {
-      this.#source.prepare('DELETE FROM pauses WHERE identity IN (?,?)').run(identity, plain)
+      scopedChange(this.#source, 'DELETE FROM pauses WHERE identity IN (?,?)', identity, plain)
       check(!one(this.#source, 'SELECT 1 FROM pauses WHERE identity IN (?,?)', identity, plain), 'PAUSE_NOT_CLEARED')
     })
     if (withdraw) this.#blocked.delete(digest([c.payloadDigest, k, false]))
@@ -180,19 +225,29 @@ export class SimulatedHost implements Host {
   }
   withdraw(c: Command, subject: TargetKey) { this.#revoke(c, subject, true) }
   withdrawals() {
-    return all<{ request: string; subject: string }>(this.#db, 'SELECT * FROM revoked WHERE pending=1').map(row => {
-      const c = grant(this.#db, row.request).c
-      const t = c.plan.targets.find(t => key(t) === row.subject)
-      check(t)
-      return freeze({ command: c, subject: { platform: t.platform, stableAccountId: t.stableAccountId } })
-    })
+    return transaction(this.#db, () => {
+      // The two queues must agree. Looking only at pending revocations
+      // would miss a deleted stop. Completed grants need no plan replay.
+      const requests = 'SELECT DISTINCT request FROM revoked WHERE pending=1' +
+        (hasSeals(this.#db) ? ' UNION SELECT request FROM revocation_seals WHERE pending=1' : '')
+      return all<{ request: string }>(this.#db, requests).flatMap(({ request }) => {
+        const c = grant(this.#db, request).c
+        return checkedRevocations(this.#db, c).filter(row => row.pending).map(row => {
+          const t = c.plan.targets.find(t => key(t) === row.subject)
+          check(t)
+          return freeze({ command: c, subject: { platform: t.platform, stableAccountId: t.stableAccountId } })
+        })
+      })
+    }, true)
   }
   confirmStop(w: Withdrawal) {
     transaction(this.#db, () => {
       const request = w.command.requestId
       check(grant(this.#db, request).c.payloadDigest === w.command.payloadDigest)
-      change(this.#db, 'UPDATE revoked SET pending=0 WHERE request=? AND subject=? AND pending=1', request, key(w.subject))
+      checkedRevocations(this.#db, w.command)
+      isolatedChange(this.#db, 'UPDATE revoked SET pending=0 WHERE request=? AND subject=? AND pending=1', request, key(w.subject))
       check(one(this.#db, 'SELECT 1 FROM revoked WHERE request=? AND subject=? AND pending=0', request, key(w.subject)))
+      sealRevocations(this.#db, w.command)
     })
   }
 
@@ -208,22 +263,23 @@ export class SimulatedHost implements Host {
       const { c, epoch } = grant(this.#db, q.command.requestId)
       requireThat(c.payloadDigest === q.command.payloadDigest && this.#current(q.nonce) === epoch, 'HOST_CHANGED')
       this.#requireReady()
-      const now = this.#options.clock ? this.#options.clock() : Date.now()
+      const now = this.#options.clock ? syncResult(this.#options.clock()) : Date.now()
       integer(now)
-      const events = [...this.#sender.pending(), ...pending(this.#source), ...this.inbox()]
-      for (const event of events) check(this.#sender.verify(event) === true, 'UNVERIFIED_SOURCE')
+      const events = [...syncResult(this.#sender.pending()), ...pending(this.#source), ...syncResult(this.inbox())]
+      for (const event of events) check(syncResult(this.#sender.verify(event)) === true, 'UNVERIFIED_SOURCE')
+      const revoked = checkedRevocations(this.#db, c)
       for (const t of q.subjects) {
-        requireThat(!one(this.#db, 'SELECT 1 FROM revoked WHERE request=? AND subject=?', c.requestId, key(t)), 'REVOKED')
+        requireThat(!revoked.some(row => row.subject === key(t)), 'REVOKED')
         requireThat(!events.some(e => key(e) === key(t)), 'EVIDENCE_PENDING')
       }
       const saved = one<{ last: number }>(this.#db, 'SELECT last FROM clock')
       requireThat(saved && now >= saved.last, 'CLOCK_ROLLBACK')
-      change(this.#db, 'UPDATE clock SET last=?', now)
+      isolatedChange(this.#db, 'UPDATE clock SET last=?', now)
       check(one(this.#db, 'SELECT 1 FROM clock WHERE last=?', now))
       // Reentrant revocations which could not be saved must also stop the
       // decision already in progress. Never clear this pause via inbox sync.
       this.#requireReady()
-      try { apply({ nonce: q.nonce, allowed: true, now }) }
+      try { syncResult(apply({ nonce: q.nonce, allowed: true, now })) }
       catch (error) { failures.push(error) }
     })
     if (failures.length) throw failures[0]
@@ -232,27 +288,27 @@ export class SimulatedHost implements Host {
 
   synchronize() {
     this.#synced = false
-    for (const raw of this.#sender.pending()) {
+    for (const raw of syncResult(this.#sender.pending())) {
       const e = receipt(raw)
-      check(this.#sender.verify(e) === true, 'UNVERIFIED_SOURCE')
+      check(syncResult(this.#sender.verify(e)) === true, 'UNVERIFIED_SOURCE')
       keep(this.#source, e)
-      this.#options.checkpoint?.('RETAINED')
-      this.#sender.acknowledge(e)
+      syncResult(this.#options.checkpoint?.('RETAINED'))
+      handover(this.#source, e, () => this.#sender.acknowledge(e))
     }
     for (const e of pending(this.#source)) {
-      check(this.#sender.verify(e) === true, 'UNVERIFIED_SOURCE')
+      check(syncResult(this.#sender.verify(e)) === true, 'UNVERIFIED_SOURCE')
       keep(this.#db, e)
-      this.#options.checkpoint?.('STAGED')
-      remove(this.#source, e)
+      syncResult(this.#options.checkpoint?.('STAGED'))
+      handover(this.#db, e, () => remove(this.#source, e))
     }
-    for (const e of this.inbox()) check(this.verify(e), 'UNVERIFIED_INBOX')
+    for (const e of syncResult(this.inbox())) check(syncResult(this.verify(e)) === true, 'UNVERIFIED_INBOX')
     this.#synced = true
   }
   inbox() { return pending(this.#db) }
-  verify(e: Receipt) { return present(this.#db, e) && this.#sender.verify(e) === true }
+  verify(e: Receipt) { return present(this.#db, e) && syncResult(this.#sender.verify(e)) === true }
   acknowledge(e: Receipt) {
-    check(this.verify(e), 'UNVERIFIED_INBOX')
-    this.#options.checkpoint?.('ACK')
+    check(syncResult(this.verify(e)) === true, 'UNVERIFIED_INBOX')
+    syncResult(this.#options.checkpoint?.('ACK'))
     remove(this.#db, e)
   }
 }

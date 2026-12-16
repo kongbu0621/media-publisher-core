@@ -70,6 +70,19 @@ export interface Approval {
 }
 export interface Command { requestId: string; plan: Plan; approval: Approval; payloadDigest: string }
 
+// TypeScript allows async functions in void callback positions. A
+// pending result cannot be used to complete a synchronous local decision.
+export function syncResult<T>(value: T, code = 'ASYNC_PORT'): T {
+  if (typeof (value as { then?: unknown } | null)?.then === 'function') {
+    const pending = Promise.resolve(value)
+    // Keep the original completion available to the caller, including
+    // any eventual rejection, without an unhandled process rejection.
+    void pending.catch(() => undefined)
+    throw new Error(code, { cause: pending })
+  }
+  return value
+}
+
 export class Refusal extends Error { }
 export function requireThat(ok: unknown, reason: string): asserts ok {
   if (!ok) throw new Refusal(reason)
