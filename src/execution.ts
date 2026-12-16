@@ -108,6 +108,7 @@ export function delivery(o: Original, operationId: string): Delivery {
 }
 
 export class Lifetime {
+  #stopped = false
   readonly scope = new ResourceScope()
   readonly interrupt = new AbortController()
   readonly finished = Promise.withResolvers<void>()
@@ -124,11 +125,25 @@ export class Lifetime {
     owners.set(this.signal, owner)
   }
   get signal() { return this.interrupt.signal }
+  stop() {
+    // ResourceScope can defer its interrupt at the recursion boundary.
+    // Stop admission now, leave abort and disposal to the phase scheduler.
+    this.#stopped = true
+    return this.scope.close()
+  }
   // Indirect waits hidden inside external promises remain the port's responsibility.
   settlement<T>(value: T) { return settlement(value, this.signal) }
   finish() {
     owners.delete(this.signal)
     this.finished.resolve()
+  }
+  // Resolving a lazy method can synchronously initiate cancellation.
+  // Recheck after resolving the callable and before it can start using
+  // the resource. A disposer must still run even on an aborted signal.
+  #borrow<T, A extends unknown[], R>(owner: T, method: (this: T, ...args: A) => R, ...args: A): R {
+    this.signal.throwIfAborted()
+    if (this.#stopped) throw new DOMException('This operation was aborted', 'AbortError')
+    return Reflect.apply(method, owner, args)
   }
   async material(media: Media, t: PlannedTarget, a: Action) {
     const bytes: Uint8Array[] = []
@@ -137,9 +152,10 @@ export class Lifetime {
       if (t.input.mode === 'STAGED' && a.slot !== file.slot) continue
       this.signal.throwIfAborted()
       const reader = await this.scope.acquire('file-' + file.slot,
-        () => this.settlement(media.open(file, this.signal)), r => this.settlement(r.close()), 200)
+        () => this.settlement(this.#borrow(media, media.open, file, this.signal)),
+        r => this.settlement(r.close()), 200)
       this.signal.throwIfAborted()
-      const raw = await this.settlement(reader.read())
+      const raw = await this.settlement(this.#borrow(reader, reader.read))
       this.signal.throwIfAborted()
       requireThat(raw instanceof Uint8Array, 'INVALID_MEDIA')
       requireThat(raw.byteLength === file.byteLength, 'MEDIA_CHANGED')

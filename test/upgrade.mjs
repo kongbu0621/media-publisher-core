@@ -1,4 +1,4 @@
-// Exercise a real alpha.2, alpha.3 or alpha.4 database, without reproducing its schema in the test.
+// Exercise a real alpha.2 through alpha.5 database, without reproducing its schema in the test.
 // Usage: node test/upgrade.mjs /path/to/built/prior
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -17,7 +17,7 @@ const here = fileURLToPath(new URL('../', import.meta.url))
 const version = JSON.parse(readFileSync(join(prior,'package.json'))).version
 const legacy = version === '0.1.0-alpha.2'
 const renumbered = version === '0.1.0-alpha.4'
-assert.ok(legacy || version === '0.1.0-alpha.3' || renumbered)
+assert.ok(legacy || version === '0.1.0-alpha.3' || renumbered || version === '0.1.0-alpha.5')
 const epoch = randomUUID()
 function worker(root, dir, mode) {
   const r = spawnSync(process.execPath, [join(root, 'test/worker.mjs'), dir, mode, epoch], {encoding:'utf8'})
@@ -75,7 +75,7 @@ for (const mode of ['received', 'before']) {
 // Alpha.3 admitted a report whose checked interval could not cover its
 // declared stream duration. Alpha.4 accepted inconsistent stream identities
 // for the same single-image cover. History must remain readable and stoppable.
-if (!legacy) {
+if (version === '0.1.0-alpha.3' || renumbered) {
   const directory = mkdtempSync(join(tmpdir(), 'coverage-upgrade-'))
   try {
     const priorModule = name => import(pathToFileURL(join(prior, 'dist', name + '.js')))

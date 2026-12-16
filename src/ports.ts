@@ -1,3 +1,5 @@
+import { isProxy } from 'node:util/types'
+import { requireThat, syncResult } from './contract.js'
 import type { Command, TargetKey } from './contract.js'
 import type { Receipt } from './events.js'
 
@@ -52,4 +54,19 @@ export interface Sender {
   /** Optional synchronous acknowledgement of this exact set after durable
    * acceptance. Never clear the entire queue or events arriving later. */
   acknowledgeBatch?(events: readonly Receipt[]): void
+}
+
+// Queue absence can authorize work. Never coerce an offline sentinel or
+// an error envelope into an empty array, or rely on a borrowed iterator.
+export function readBatch<T, U>(value: readonly T[], project: (item: T) => U): U[] {
+  const source = syncResult(value)
+  requireThat(Array.isArray(source) && !isProxy(source), 'INVALID_PORT_BATCH')
+  const snapshot: U[] = []
+  const size = source.length
+  for (let index = 0; index < size; index++) {
+    const row = Object.getOwnPropertyDescriptor(source, String(index))
+    requireThat(row && Object.hasOwn(row, 'value'), 'INVALID_PORT_BATCH')
+    snapshot.push(project(row.value as T))
+  }
+  return snapshot
 }

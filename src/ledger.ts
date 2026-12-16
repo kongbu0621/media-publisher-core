@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { closeSync, existsSync, openSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { freeze, id, integer, key, Refusal, requireThat, verifyCommand } from './contract.js'
 import type { Action, Command, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
@@ -442,8 +443,12 @@ export function appendVersion(db: DatabaseSync, t: TargetState) {
     t.version, t.state, JSON.stringify(t), t.targetId, old)
   change(db, 'INSERT INTO history VALUES(?,?,?)', t.targetId, t.version, digest(t))
 }
-export function verifySaved(db: DatabaseSync, t: TargetState, read?: ReadCommand) {
-  check(digest(original(db, t.targetId, read).state) === digest(t), 'INCOMPLETE_UPDATE')
+export function verifySaved(db: DatabaseSync, t: TargetState, read?: ReadCommand, expected?: readonly Receipt[]) {
+  const saved = original(db, t.targetId, read)
+  check(digest(saved.state) === digest(t), 'INCOMPLETE_UPDATE')
+  // Unselected polls may veto a later release without changing the state.
+  // Compare the entire ordered log against the transaction's independent copy.
+  if (expected) check(isDeepStrictEqual(saved.observations, expected), 'OBSERVATION_MISMATCH')
 }
 export function save(db: DatabaseSync, t: TargetState) {
   appendVersion(db, t)

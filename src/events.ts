@@ -148,6 +148,7 @@ export function observeBatch(db: DatabaseSync, events: readonly Receipt[]): Rece
     const seal = digest(e)
     change(db, 'INSERT INTO observations VALUES(?,?,?,?,?,?,?)', ...identity, JSON.stringify(e), seal)
     change(db, 'INSERT INTO observation_bindings VALUES(?,?,?,?,?,?)', ...identity, seal)
+    o.observations.push(e)
     evidence.set(e.operationId, include(previous, e))
     if (others.length || order === 'dispute' || contradictsDelivery(op, e) || t.disputed) {
       dispute(e.eventId, [o, ...others.map(r => load(r.id).original)])
@@ -169,7 +170,8 @@ export function observeBatch(db: DatabaseSync, events: readonly Receipt[]): Rece
   }
 
   const accepted = uniqueReceipts(events).filter(observe)
-  for (const { original } of targets.values()) verifySaved(db, original.state, readback)
+  for (const { original } of targets.values())
+    verifySaved(db, original.state, readback, original.observations)
   return accepted
 }
 

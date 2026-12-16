@@ -14,7 +14,7 @@ import type { Claim, ManualReport, Original, TargetState, TargetView } from './l
 import { requireCurrentMedia, delivery, Lifetime, objectsValid } from './execution.js'
 import type { Adapter, Media } from './execution.js'
 import { observeBatch, receipt } from './events.js'
-import type { Checkpoint, Host, Withdrawal } from './ports.js'
+import { readBatch, type Checkpoint, type Host, type Withdrawal } from './ports.js'
 import { change, check, one, scopedChange, transaction } from './sqlite.js'
 
 export { createPlan, createPlan as plan, approvalFor, Refusal } from './contract.js'
@@ -95,7 +95,7 @@ export class Publisher {
       // A host may recycle its pending array and entries on the first ack.
       // Own this batch first, rebuilding shared commands once per object.
       const commands = new Map<Command, Command>()
-      const withdrawals = Array.from(syncResult(this.#host.withdrawals()), ({ command: raw, subject }) => {
+      const withdrawals = readBatch(this.#host.withdrawals(), ({ command: raw, subject }) => {
         let c = commands.get(raw)
         if (!c) {
           c = recordedCommand(raw.requestId, raw.plan, raw.approval)
@@ -109,7 +109,7 @@ export class Publisher {
       syncResult(this.#host.synchronize())
       // No host callback during ledger writes. The commit includes every
       // dispute and proof. Only matched, durably verified events can leave.
-      const pending = syncResult(this.#host.inbox()).map(raw => receipt(raw))
+      const pending = readBatch(this.#host.inbox(), receipt)
       for (const e of pending) check(syncResult(this.#host.verify(e)) === true, 'UNVERIFIED_INBOX')
       if (!pending.length) return
       const accepted = this.#store.write(db => observeBatch(db, pending))
@@ -376,7 +376,7 @@ export class Publisher {
 
   #interrupt(id: string) {
     const life = this.#active.get(id)
-    if (life) void this.#calling.run(life, () => life.scope.close())
+    if (life) void this.#calling.run(life, () => life.stop())
   }
 
   close(): Promise<void> {

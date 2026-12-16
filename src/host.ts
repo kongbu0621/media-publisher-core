@@ -9,7 +9,7 @@ import { checkWindow } from './execution.js'
 import { receipt, uniqueReceipts, type Receipt } from './events.js'
 import { all, check, directory, isolatedChange, one, scopedChange } from './sqlite.js'
 import { SimulationStore } from './queue.js'
-import { isFinalCheck, type Host, type Challenge, type Reply, type Sender, type Withdrawal } from './ports.js'
+import { isFinalCheck, readBatch, type Host, type Challenge, type Reply, type Sender, type Withdrawal } from './ports.js'
 
 // Only the built-in simulator can additionally check the underlying
 // SQLite commits without re-entering a sender port after the last sample.
@@ -294,7 +294,7 @@ export class SimulatedHost implements Host {
   #senderEvents() {
     // A port may recycle its buffers as soon as verification starts.
     // Own every value before the first callback, including for admission.
-    return Array.from(syncResult(this.#sender.pending()), receipt)
+    return readBatch(this.#sender.pending(), receipt)
   }
 
   #verified(envelopes: Receipt[]) {
@@ -370,7 +370,7 @@ export class SimulatedHost implements Host {
         try {
           const snapshot = this.#evidenceVersion()
           const events = this.#verified([
-            ...this.#senderEvents(), ...pending(this.#source.db), ...Array.from(syncResult(this.inbox()), receipt)
+            ...this.#senderEvents(), ...pending(this.#source.db), ...readBatch(this.inbox(), receipt)
           ])
           const pendingSubjects = new Set(events.map(key))
           const revoked = checkedRevocations(this.#db, c)
@@ -440,8 +440,8 @@ export class SimulatedHost implements Host {
       handover(this.#host, retained, () => remove(this.#source, retained))
     }
     const snapshot = this.#evidenceVersion()
-    for (const e of syncResult(this.inbox())) check(syncResult(this.verify(e)) === true, 'UNVERIFIED_INBOX')
-    check(!syncResult(this.#sender.pending()).length && !pending(this.#source.db).length, 'INCOMPLETE_SYNC')
+    for (const e of readBatch(this.inbox(), receipt)) check(syncResult(this.verify(e)) === true, 'UNVERIFIED_INBOX')
+    check(!this.#senderEvents().length && !pending(this.#source.db).length, 'INCOMPLETE_SYNC')
     check(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED')
     this.#host.progress()
     this.#source.checked('pauses')
@@ -450,7 +450,7 @@ export class SimulatedHost implements Host {
   inbox() { return this.#host.checked('pending', () => pending(this.#db)) }
   verify(e: Receipt) { return present(this.#db, e) && syncResult(this.#sender.verify(e)) === true }
   acknowledge(e: Receipt) { this.#acknowledge([e]) }
-  acknowledgeBatch(events: readonly Receipt[]) { this.#acknowledge(events.map(e => receipt(e))) }
+  acknowledgeBatch(events: readonly Receipt[]) { this.#acknowledge(readBatch(events, receipt)) }
   #acknowledge(events: readonly Receipt[]) {
     if (!events.length) return
     for (const e of events) check(syncResult(this.verify(e)) === true, 'UNVERIFIED_INBOX')

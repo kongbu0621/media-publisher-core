@@ -204,3 +204,7 @@ node --test test/{final-port,revocation-read,port-lifetime,receiver-index,receip
 ```sh
 node --test test/{grant-batch,controller-wait,object-order,receiver-lookup,media-contract}.test.mjs
 ```
+
+### alpha.6 升级与回归
+
+以 [alpha.5](https://github.com/kongbu0621/media-publisher-core/commit/771ea0987e892d8ac3b06b555b4df8e2ca3581e8) 作为第四组已构建旧版输入，连同 alpha.2 至 alpha.4 分别运行 `node test/upgrade.mjs <旧版目录>`。不改写旧表。每组均检查接收前停止和接收后四次离线重启，alpha.3 与 alpha.4 另保留各自历史上可创建的矛盾计划。严格编译后重新运行全部产品测试、次序矩阵、变异、积压基准、独立模型和打包验证。

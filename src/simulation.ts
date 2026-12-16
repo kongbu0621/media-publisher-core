@@ -6,7 +6,7 @@ import type { PlannedTarget } from './contract.js'
 import { receipt, type Receipt } from './events.js'
 import { revision, settlement, type Adapter, type Delivery } from './execution.js'
 import { bindReceiver } from './host.js'
-import type { Sender } from './ports.js'
+import { readBatch, type Sender } from './ports.js'
 import { SimulationStore } from './queue.js'
 import { all, check, directory, isolatedChange, one, transaction } from './sqlite.js'
 export { SimulatedHost } from './host.js'
@@ -82,7 +82,7 @@ export class SimulatedPlatform implements Adapter, Sender {
   emit(raw: Receipt) { this.emitBatch([raw]) }
   /** Enqueue a burst in one witnessed transaction. Never call perform again. */
   emitBatch(raw: readonly Receipt[]) {
-    const events = raw.map(e => receipt(e))
+    const events = readBatch(raw, receipt)
     if (!events.length) return
     this.#store.write(() => {
       for (const e of events) this.#record(e, true)
@@ -130,12 +130,18 @@ export class SimulatedPlatform implements Adapter, Sender {
     // Follow the original hit and check the full correlation before making
     // anything pending, under the same writer as the queue seal.
     this.#store.write(() => {
-      const hits = all<{ id: string; subject: string; step: string; event: string | null }>(this.#db,
-        'SELECT id,subject,step,event FROM hits WHERE op=? LIMIT 2', d.operationId)
+      const hits = all<{ id: string; subject: string; step: string; event: string | null; data: string }>(this.#db,
+        'SELECT id,subject,step,event,data FROM hits WHERE op=? LIMIT 2', d.operationId)
       const [hit] = hits
       if (!hit) return
       check(hits.length === 1 && hit.id === d.targetId && hit.subject === key(d) &&
         hit.step === d.action.step, 'LOOKUP_MISMATCH')
+      // The index and event can agree while the actual delivery differs
+      // in content, prior objects or target. Check it before either path.
+      let saved: string
+      try { saved = digest(JSON.parse(hit.data)) }
+      catch (cause) { throw new Error('LOOKUP_MISMATCH', { cause }) }
+      check(saved === digest(d), 'LOOKUP_MISMATCH')
       if (d.action.step === 'HANDOFF') {
         check(hit.event === null, 'LOOKUP_MISMATCH')
         return
@@ -159,7 +165,7 @@ export class SimulatedPlatform implements Adapter, Sender {
     return !!row && digest(e) === digest(decode(row))
   }
   acknowledge(e: Receipt) { this.#acknowledge([e]) }
-  acknowledgeBatch(events: readonly Receipt[]) { this.#acknowledge(events.map(e => receipt(e))) }
+  acknowledgeBatch(events: readonly Receipt[]) { this.#acknowledge(readBatch(events, receipt)) }
   #acknowledge(events: readonly Receipt[]) {
     if (!events.length) return
     this.#store.write(() => {
