@@ -1,0 +1,274 @@
+import { digest } from '@kongbu0621/media-platform-specs'
+import type { Asset, Decision } from '@kongbu0621/media-platform-specs'
+import { plan as preview, type Target } from './index.js'
+import { only } from './preview-data.js'
+
+export interface TargetKey { platform: string; stableAccountId: string }
+export type Mode = 'DIRECT' | 'STAGED' | 'MANUAL'
+export type Step = 'UPLOAD' | 'UPLOAD_PART' | 'DRAFT' | 'FINAL_SUBMIT' | 'HANDOFF'
+export interface Action {
+  step: Step
+  slot: number
+  partId: number
+  offset: number
+  length: number
+}
+export interface FileRef {
+  slot: number
+  role: 'VIDEO' | 'COVER'
+  sha256: string
+  byteLength: number
+  mediaType: string
+  reportDigest: string
+}
+export interface RemoteObject extends TargetKey {
+  targetId: string
+  operationId: string
+  remoteId: string
+  expiresAt: number
+  action: Action
+  contentDigest: string
+}
+export interface Continuation {
+  targetId: string
+  version: number
+  reuse: readonly RemoteObject[]
+}
+export interface Destination extends Target {
+  mode: Mode
+  /** Per-file byte ranges in delivery order. An empty list means whole-file upload. */
+  parts?: readonly (readonly number[])[]
+  draft?: boolean
+  previous?: Continuation
+}
+export interface PlanInput { video: Asset; targets: readonly Destination[]; asOf: number }
+export interface PlannedTarget extends TargetKey {
+  input: Destination
+  files: readonly FileRef[]
+  decision: Decision
+  steps: readonly Action[]
+}
+export interface Plan {
+  schema: 'Plan/v1'
+  timing: 'IMMEDIATE'
+  video: Asset
+  asOf: number
+  targets: readonly PlannedTarget[]
+  state: 'READY' | 'BLOCKED'
+  planDigest: string
+}
+export interface Approval {
+  schema: 'Approval/v1'
+  requestId: string
+  approvalId: string
+  approvedBy: string
+  authorizationRef: string
+  planDigest: string
+  subjects: readonly (TargetKey & { scopeDigest: string })[]
+  startsAt: number
+  expiresAt: number
+}
+export interface Command { requestId: string; plan: Plan; approval: Approval; payloadDigest: string }
+
+export class Refusal extends Error { }
+export function requireThat(ok: unknown, reason: string): asserts ok {
+  if (!ok) throw new Refusal(reason)
+}
+export function id(value: unknown): asserts value is string {
+  requireThat(typeof value === 'string' && value.length && value.trim() === value &&
+    !value.includes('\0') && value.isWellFormed(), 'INVALID_ID')
+}
+export function hash(value: unknown): asserts value is string {
+  requireThat(typeof value === 'string' && /^[0-9a-f]{64}$/.test(value), 'INVALID_DIGEST')
+}
+export function integer(value: unknown): asserts value is number {
+  requireThat(typeof value === 'number' && Number.isSafeInteger(value) && value >= 0, 'INVALID_INTEGER')
+}
+export function freeze<T>(x: T): T {
+  if (x && typeof x === 'object') {
+    for (const part of Object.values(x)) freeze(part)
+    Object.freeze(x)
+  }
+  return x
+}
+export function copy<T>(value: T): T {
+  // Specs checks Unicode, safe integers, descriptors, dense arrays and plain data.
+  digest(value)
+  return JSON.parse(JSON.stringify(value)) as T
+}
+export function key(t: TargetKey): string {
+  id(t.platform)
+  id(t.stableAccountId)
+  return JSON.stringify([t.platform, t.stableAccountId])
+}
+export function exact(x: object, keys: string) {
+  requireThat(only(x, keys.split(' ')), 'UNKNOWN_FIELD')
+}
+function file(asset: Asset, slot: number): FileRef {
+  exact(asset, 'sha256 byteLength primary report')
+  hash(asset.sha256)
+  integer(asset.byteLength)
+  integer(asset.primary)
+  requireThat(asset.byteLength > 0, 'EMPTY_FILE')
+  const r = asset.report
+  exact(r, 'schema inspector status reason inputSha256 byteLength configDigest toolchainDigest tools mode sampleMs inventoryComplete streamInventory checkedStreams containerDuration format imageIntegrity imageCheckVersion imageAspectChecked imageDisplayVersion webpLosslessPayload containerIntegrity audioSignal')
+  if (r.tools) exact(r.tools, 'ffmpeg ffprobe magick')
+  if (r.containerDuration) exact(r.containerDuration, 'numerator denominator unit source')
+  for (const row of r.streamInventory) {
+    exact(row, 'index kind attached default codec language width height displayWidth displayHeight displayTransformVerified geometryFrames rotation pixelAspect timeBase startPts streamDuration declaredFrames aviTimingSlots')
+    if (row.streamDuration) exact(row.streamDuration, 'numerator denominator unit source')
+  }
+  for (const row of r.checkedStreams) {
+    exact(row, 'index mode status frames reason exitCode range')
+    if (row.range) exact(row.range, 'start end timeBase')
+  }
+  hash(r.configDigest)
+  hash(r.toolchainDigest)
+  if (r.inputSha256 !== null) hash(r.inputSha256)
+  return {
+    slot, role: slot === 1 ? 'VIDEO' : 'COVER', sha256: asset.sha256,
+    byteLength: asset.byteLength, mediaType: r.format ?? 'unknown', reportDigest: digest(r)
+  }
+}
+function scalar(step: Step): Action { return { step, slot: 0, partId: 0, offset: 0, length: 0 } }
+
+export function content(t: PlannedTarget, a: Action): string {
+  return a.slot ? digest(t.files[a.slot - 1]) : digest([t.files, t.input.fields])
+}
+function steps(t: Destination, files: FileRef[], subject: TargetKey): Action[] {
+  const final = t.capabilities.requested.includes('SUBMIT')
+  requireThat(['DIRECT', 'STAGED', 'MANUAL'].includes(t.mode), 'INVALID_MODE')
+  requireThat(t.draft === undefined || typeof t.draft === 'boolean', 'INVALID_DRAFT')
+  let actions: Action[] = []
+  if (t.mode === 'STAGED') {
+    requireThat(t.parts === undefined || (Array.isArray(t.parts) && t.parts.length === files.length), 'INVALID_PARTS')
+    for (const f of files) {
+      const sizes = t.parts === undefined ? [] : t.parts[f.slot - 1]
+      requireThat(Array.isArray(sizes), 'INVALID_PARTS')
+      let offset = 0
+      for (const [i, length] of sizes.entries()) {
+        integer(length)
+        requireThat(length > 0 && length <= f.byteLength - offset, 'INVALID_PARTS')
+        actions.push({ step: 'UPLOAD_PART', slot: f.slot, partId: i + 1, offset, length })
+        offset += length
+      }
+      if (!sizes.length) actions.push({ step: 'UPLOAD', slot: f.slot, partId: 0, offset: 0, length: f.byteLength })
+      else requireThat(offset === f.byteLength, 'INVALID_PARTS')
+    }
+    if (t.draft) actions.push(scalar('DRAFT'))
+    if (final) actions.push(scalar('FINAL_SUBMIT'))
+  } else {
+    requireThat(final && t.parts === undefined && t.draft === undefined, 'INVALID_ACTION_SCOPE')
+    actions.push(scalar(t.mode === 'DIRECT' ? 'FINAL_SUBMIT' : 'HANDOFF'))
+  }
+  if (t.previous !== undefined) {
+    const prior = t.previous
+    exact(prior, 'targetId version reuse')
+    id(prior.targetId)
+    integer(prior.version)
+    requireThat(Array.isArray(prior.reuse) && (!prior.reuse.length || t.mode === 'STAGED'), 'INVALID_REUSE')
+    for (const obj of prior.reuse) {
+      exact(obj, 'platform stableAccountId targetId operationId remoteId expiresAt action contentDigest')
+      id(obj.targetId)
+      id(obj.operationId)
+      id(obj.remoteId)
+      integer(obj.expiresAt)
+      hash(obj.contentDigest)
+      const pos = actions.findIndex(a => digest(a) === digest(obj.action))
+      requireThat(pos === 0 && key(obj) === key(subject) &&
+        ['UPLOAD', 'UPLOAD_PART', 'DRAFT'].includes(obj.action.step), 'INVALID_REUSE')
+      actions.splice(pos, 1)
+    }
+  }
+  requireThat(actions.length, 'NO_REMAINING_STEP')
+  return actions
+}
+
+/** Build an immutable plan locally. No call to a runtime port. */
+export function createPlan(input: PlanInput): Plan {
+  const data = copy(input)
+  exact(data, 'video targets asOf')
+  integer(data.asOf)
+  const video = file(data.video, 1)
+  requireThat(Array.isArray(data.targets) && data.targets.length > 0, 'NO_TARGET')
+  const bySubject = new Map<string, Destination>()
+  const targets = data.targets.map(t => {
+    exact(t, 'profile capabilities fields cover mode draft parts previous')
+    exact(t.fields, 'title description tags visibility declaration')
+    id(t.fields.visibility)
+    const { profile, capabilities, fields, cover } = t
+    const subject = { platform: profile.selector.platform, stableAccountId: capabilities.stableAccountId }
+    exact(profile, 'schema revision selector rules title declarationRequired duration dimensions cover')
+    exact(profile.selector, 'platform entry region accountType contentType')
+    if (profile.title) exact(profile.title, 'unit max inclusive required')
+    if (profile.duration) exact(profile.duration, 'numerator denominator unit durationBasis inclusive')
+    if (profile.dimensions) exact(profile.dimensions, 'basis maxWidth maxHeight')
+    if (profile.cover) exact(profile.cover, 'maxWidth maxHeight')
+    exact(capabilities, 'stableAccountId adapter account requested requireQuery')
+    id(profile.revision)
+    id(profile.selector.entry)
+    for (const evidence of [profile.rules, capabilities.adapter, capabilities.account]) {
+      exact(evidence, 'source revision verifiedAt expiresAt revoked scope supports')
+      exact(evidence.scope, 'platform entry region accountType contentType stableAccountId')
+      exact(evidence.supports, 'UPLOAD SUBMIT COVER VISIBILITY QUERY SCHEDULE')
+      id(evidence.revision)
+      id(evidence.source)
+    }
+    bySubject.set(key(subject), t)
+    return { profile, capabilities, fields, ...(cover === undefined ? {} : { cover }) }
+  })
+  const p = preview({ video: data.video, targets, asOf: data.asOf })
+  const selected = p.targets.map(card => {
+    const t = bySubject.get(key(card))!
+    const subject = { platform: card.platform, stableAccountId: card.stableAccountId }
+    const files = t.cover ? [video, file(t.cover, 2)] : [video]
+    const actions = steps(t, files, subject)
+    return { ...subject, input: t, decision: card.decision as Decision, files, steps: actions }
+  })
+  for (const t of selected) {
+    for (const obj of t.input.previous?.reuse ?? []) {
+      requireThat(content(t, obj.action) === obj.contentDigest, 'REUSE_CONTENT_CHANGED')
+    }
+  }
+  const state = selected.every(t => t.decision.state === 'ALLOW' && t.decision.window &&
+    (t.input.previous?.reuse ?? []).every(o => o.expiresAt > data.asOf)) ? 'READY' : 'BLOCKED'
+  const core = { schema: 'Plan/v1', timing: 'IMMEDIATE', video: data.video, state } as const
+  const planDigest = digest({
+    ...core, targets: selected.map(({ decision, ...t }) => {
+      const { asOf, ...evidence } = decision
+      return { ...t, decision: evidence }
+    })
+  })
+  return freeze({ ...core, targets: selected, planDigest, asOf: data.asOf })
+}
+
+export function validatePlan(plan: Plan) {
+  const safe = copy(plan)
+  const expected = createPlan({ video: safe.video, asOf: safe.asOf, targets: safe.targets.map(t => t.input) })
+  requireThat(digest(safe) === digest(expected) && safe.state === 'READY', 'UNAPPROVABLE_PLAN')
+  return expected
+}
+
+/** Constructs data only. The host must independently authorize the exact binding. */
+export function approvalFor(requestId: string, approvalId: string, plan: Plan, startsAt: number, expiresAt: number, approvedBy: string, authorizationRef: string): Approval {
+  id(requestId)
+  id(approvalId)
+  id(approvedBy)
+  id(authorizationRef)
+  integer(startsAt)
+  integer(expiresAt)
+  requireThat(expiresAt > startsAt, 'INVALID_WINDOW')
+  const subjects = plan.targets.map(t => ({
+    platform: t.platform, stableAccountId: t.stableAccountId,
+    scopeDigest: digest([t.input.mode, t.steps, t.files, t.input.previous ?? null])
+  }))
+  return freeze({ schema: 'Approval/v1', requestId, approvalId, approvedBy, authorizationRef, planDigest: plan.planDigest, subjects, startsAt, expiresAt })
+}
+export function command(requestId: string, plan: Plan, approval: Approval): Command {
+  const fixed = validatePlan(plan)
+  const a = copy(approval)
+  const expected = approvalFor(requestId, a.approvalId, fixed, a.startsAt, a.expiresAt, a.approvedBy, a.authorizationRef)
+  requireThat(digest(a) === digest(expected), 'INVALID_APPROVAL')
+  const payloadDigest = digest(['Confirm/v1', fixed.planDigest, digest(a)])
+  return freeze({ requestId, plan: fixed, approval: expected, payloadDigest })
+}

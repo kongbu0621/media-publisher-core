@@ -1,0 +1,56 @@
+import { spawnSync } from 'node:child_process'
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import assert from 'node:assert/strict'
+
+// Independent compiled copies. Only a failing assertion kills a mutation.
+const mutations = [
+  ['engine', 'reply?.nonce === nonce', 'true', 'races', 'T38 T46'],
+  ['engine', 'reply.allowed === true', '!!reply.allowed', 'races', 'T38 T46'],
+  ['engine', 'now < c.approval.expiresAt', 'now <= c.approval.expiresAt', 'races', 'INTENT expired'],
+  ['engine', 'record.command.payloadDigest === c.payloadDigest', 'true', 'engine', 'T05 T12'],
+  ['engine', "unsent ? 'NOT_SENT' : 'UNKNOWN'", "'NOT_SENT'", 'races', 'PERMITTED expired'],
+  ['engine', 'if (cleanup.length)', 'if (false)', 'races', 'cleanup exceptions'],
+  ['execution', "createHash('sha256').update(data).digest('hex') === file.sha256", 'true', 'races', 'snapshot rejects'],
+  ['execution', 'a.offset + a.length', 'a.offset + a.length - 1', 'engine', 'T15 T20'],
+  ['execution', 'now < w.expiresAt', 'now <= w.expiresAt', 'races', 'snapshot rejects'],
+  ['execution', "d.actions.QUERY === 'ALLOW'", 'true', 'races', 'T07 no query'],
+  ['ledger', 't.version === expected', 'true', 'races', 'INTENT stop'],
+  ['ledger', 'Number.MAX_SAFE_INTEGER - room', 'Number.MAX_SAFE_INTEGER', 'storage', 'T52 version'],
+  ['ledger', "!t.disputed && t.state === 'PUBLISHED'", "t.state === 'PUBLISHED'", 'engine', 'T24 one work'],
+  ['ledger', 't.stopped && key(t) === key(target)', 'key(t) === key(target)', 'storage', 'missing actions DIRECT'],
+  ['ledger', "latest.visibility === o.target.input.fields.visibility", 'true', 'engine', 'T08 T14'],
+  ['events', 'e.revision < old.revision', 'false', 'engine', 'T08 T14'],
+  ['events', 'if (others.length ||', 'if (false ||', 'engine', 'T24 one work'],
+  ['events', 'ids.add(r.id)', 'ids.add(o.state.targetId)', 'storage', 'missing actions DIRECT'],
+  ['host', '!this.#blocked.size && this.#synced', 'this.#synced', 'storage', 'restart ack DIRECT'],
+  ['host', 'now >= saved.last', 'true', 'races', 'clocks at start'],
+  ['host', '!events.some(e => key(e) === key(t))', 'true', 'stress', 'same account'],
+  ['host', 'this.#current(q.nonce) === epoch', 'true', 'races', 'PERMITTED epoch'],
+  ['simulation', 'this.#hit(d, e.eventId);', 'this.#hit(d, e.eventId); this.#hit(d, e.eventId);', 'engine', 'T15 T20'],
+  ['simulation', 'd.operationId, d.targetId, key(d), d.action.step, event', 'randomUUID(), d.targetId, key(d), d.action.step, event', 'crash', 'SIGKILL at received']
+]
+const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
+try {
+  for (const path of ['test', 'examples', 'dist', 'package.json']) cpSync(path, join(dir, path), { recursive: true })
+  symlinkSync(resolve('node_modules'), join(dir, 'node_modules'), 'junction')
+  const run = (args) => spawnSync(process.execPath, ['--test', '--test-reporter=spec', ...args], {
+    cwd: dir, encoding: 'utf8', timeout: 60000
+  })
+  const baseline = run([...new Set(mutations.map(m => 'test/' + m[3] + '.test.mjs'))])
+  assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr)
+  for (const [module, from, to, file, pattern] of mutations) {
+    const path = join(dir, 'dist', module + '.js')
+    const source = readFileSync(path, 'utf8')
+    assert.equal(source.split(from).length, 2, from)
+    writeFileSync(path, source.replace(from, to))
+    const r = run(['--test-name-pattern=' + pattern, 'test/' + file + '.test.mjs'])
+    writeFileSync(path, source)
+    assert.ifError(r.error)
+    assert.ok(r.status === 1 && /AssertionError|ERR_ASSERTION/.test(r.stdout) &&
+      !/SyntaxError|timed out|cancelled by parent/.test(r.stdout + r.stderr), from + '\n' + r.stdout + r.stderr)
+    console.log('detected', module, from)
+  }
+  console.log(mutations.length, 'runtime mutations detected')
+} finally { rmSync(dir, { recursive: true, force: true }) }

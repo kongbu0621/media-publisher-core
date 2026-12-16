@@ -1,0 +1,28 @@
+import {
+  Publisher, createPlan, approvalFor, type PlanInput, type Receipt,
+  type Media, type Options, type TargetView
+} from '@kongbu0621/media-publisher-core/engine'
+import { SimulatedHost, SimulatedPlatform } from '@kongbu0621/media-publisher-core/simulation'
+import type { Preview } from '@kongbu0621/media-publisher-core'
+declare const input: PlanInput
+declare const preview: Preview
+declare const media: Media
+const adapter = new SimulatedPlatform('test')
+const host = new SimulatedHost('test', adapter)
+const opts: Options = { directory: 'test', host, adapter, media }
+const p = new Publisher(opts)
+const plan = createPlan(input)
+const approval = approvalFor('req', 'approval', plan, 0, 200, 'me', 'ref')
+host.approve(plan, approval)
+const t: TargetView = p.confirm('req', plan, approval).targets[0]!
+const r: Receipt = t.observations[0]!
+void p.reconcile(t.targetId)
+void p.run(t.targetId, t.version)
+// @ts-expect-error a preview cannot be registered
+p.confirm('req', preview, approval)
+// @ts-expect-error no raw receipt injection port on the engine
+p.observe(r)
+// @ts-expect-error a write must include a version
+void p.run(t.targetId)
+// @ts-expect-error a trusted host must be supplied
+new Publisher({ directory: 'test', adapter, media })

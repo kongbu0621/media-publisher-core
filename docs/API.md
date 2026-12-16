@@ -1,0 +1,66 @@
+# P0b 本机执行接口
+
+Node.js 24，ESM。根入口保留 P0a 的 `plan`、`comparePreview` 和 `simulatedTargets`。`/engine` 提供正式计划与 `Publisher`。`/simulation` 提供可复现实验，所有身份、规则和平台均为虚构数据。示例的 `Inspection/v1` 仅用于测试。
+
+## 从输入到确认
+
+```js
+import { Publisher, createPlan, approvalFor } from '@kongbu0621/media-publisher-core/engine'
+import { SimulatedHost, SimulatedPlatform } from '@kongbu0621/media-publisher-core/simulation'
+
+// directory 是新的本地目录。后续打开同一份历史应省略 initialize。
+const adapter = new SimulatedPlatform(directory, { initialize: true })
+const host = new SimulatedHost(directory, adapter, { initialize: true })
+const p = new Publisher({ directory, host, adapter, media, initialize: true })
+try {
+  p.recover()
+  const plan = createPlan(input)
+  if (plan.state !== 'READY') throw Error('Review per-target decisions')
+  const approval = approvalFor(requestId, approvalId, plan, start, end, reviewer, authRef)
+  // 仅限模拟宿主。实际应用须在展示完整计划并取得确认后保存原始绑定。
+  host.approve(plan, approval)
+  const batch = p.confirm(requestId, plan, approval)
+  const t = batch.targets[0]
+  if (t?.next === 'RUN') await p.run(t.targetId, t.version)
+} finally {
+  await p.close()
+  host.close()
+  adapter.close()
+}
+```
+
+可直接运行包内的 `examples/local.mjs`。宿主和适配器由调用方拥有。每个控制器只负责自己取得的执行库、写锁、借用任务和读取器。
+
+- `createPlan(input)` 也导出为 `/engine` 的 `plan`。输入含唯一视频、非空目标集合及 UTC 毫秒 `asOf`。素材含 `sha256`、`byteLength`、主流索引 `primary` 和完整检测报告 `report`。每个目标沿用预演的 `profile`、`capabilities`、最终 `fields` 和可选 `cover`，必须明确 `fields.visibility` 及 `mode`。缺失与空值分别处理。未定义的字段、非法主体及非规范摘要会抛错。
+- `DIRECT` 一次调用提交全部素材。`MANUAL` 只在本人要求时交接。两者要求请求含 `UPLOAD` 与 `SUBMIT`。`STAGED` 允许仅上传或上传后提交。`parts` 可省略，或按视频、封面顺序各列一组正整数字节长度，空组代表整件，分片须恰好覆盖文件。`draft: true` 显式增加草稿步骤。计划不发起定时动作。
+- 计划按平台和稳定账号归一排序并递归冻结。查看 `targets[].decision` 的原因、动作和证据时窗。只有整批通过才为 `READY`。`approvalFor(requestId, approvalId, plan, startsAt, expiresAt, approvedBy, authorizationRef)` 生成批准数据，宿主必须独立保管并认可其准确绑定。生效区间含起点、不含终点。授权引用只存不透明标识，禁止传入账号秘密。
+- `confirm` 从完整输入重算计划。首次登记按一个事务完成所有目标。原号原负载返回原批次最新状态或 `WITHDRAWN`。原号异参拒绝。若调用结果丢失，使用 `get` 查回或以原参数重试。`get` 返回 `null` 只表示当前未查到。
+
+## 运行、停止与恢复
+
+| 方法 | 行为 |
+| --- | --- |
+| `recover()` | 首次打开及存储故障后必须执行。立即废止旧任期，清临时领取，将未结意图转成未知，补办撤回与本地证据交接。全部成功后才可执行。没有平台查询或自动投稿 |
+| `get(requestId)`、`target(targetId)` | 读取批次或原目标。独立观察者用 `inspect(directory, requestId, host)`，只读连接不会回收任务 |
+| `run(targetId, version)` | 一次只执行一个批准步骤。与相同目标的活动调用互斥。后续步骤读回最新版本再调用。多个目标可用 `Promise.allSettled` |
+| `cancel(targetId, version)` | 版本匹配时持久停止后续步骤，随后发出中断。重复停止返回首次决定。`VERSION_CONFLICT` 时读回原目标，不套用新持有者。已许可时保留记录 |
+| `withdraw(requestId, plan, approval, subject)` | 原确认回复不明时按平台和稳定账号撤回。宿主先保存撤销与待办，未登记则整批作废，已登记则只停原目标。失败须查回或重试 |
+| `beginHandoff(targetId, version)` | 仅 `HANDOFF_PENDING`，先记永久许可再交材料。回复丢失时只核对已有交接 |
+| `reportManual(targetId, {source, work, time})` | 仅交接或未知状态，追加本人线索。不能生成平台证明 |
+| `sync()` | 重放本地证据及已持久化的撤回。匹配失败保留原件。不会恢复执行任期 |
+| `reconcile(targetId, version?)` | 仅核对原动作，省略版本时读取当前版本。主动查询需有效授权、当前身份和查询能力。无许可的未知意图保留供人工核对 |
+| `close()` | 启动全部中断，等借用、清理和记账结束才释放单写权。重复调用共享一个 Promise。不能从自己的借用或清理任务等待本控制器关闭 |
+
+`run`、`beginHandoff`、`reconcile` 返回 `Promise<{target, cleanup}>`。平台结果看 `target`。清理错误单列，库内只记资源名，运行时报告保留原异常。执行失败会拒绝 Promise，同时出现多项错误时保留 `AggregateError.errors`。接收后丢回复可抛 `RESPONSE_LOST`，先查目标，禁止按异常重试外发。
+
+`next` 表示当前状态允许尝试的入口，每次仍要通过授权。`verified` 只统计无争议的可信发布。`effect` 为 `MATCH`、`MISMATCH` 或 `UNVERIFIED`，只有匹配才增加 `matched`。意外定时、范围不符和争议应提示核对。`stopped`、`stop`、`operations`、`observations`、`reports`、`cleanup` 分开读取，不能把停止解释成撤稿。
+
+接续要先证明原目标可转移并停止，另建新计划和批准。`previous` 填原 `targetId`、准确 `version` 及 `reuse`。已上传对象按原顺序完整复用，所选入口、文件、动作、主体、证据和期限必须匹配。更换封面时从复用清单中去掉旧封面对象，保留原视频，按新计划上传新封面。已有草稿绑定原字段与素材，不能替换其内容。未知、已受理、人工已交接、已发布和争议历史均不能新开投稿。
+
+## 可信端口
+
+- `Host.access` 区分读、停止和本人报告。`decide` 同步串行处理本次挑战与撤销，校验命令绑定、原批准连续性、当前时间和待处理证据，只允许在锁内回调一次并原样回显随机序号。返回值必须为 `undefined`。授权、证据及身份检查都只读本地事实，不在事务内等待网络。`withdrawals` 和 `confirmStop` 负责待办交接。
+- `Media.open(file, signal)` 返回本次借用独有的读取器。`read()` 提供完整字节，`close()` 释放。当前实现持有内存快照，每次上传分片也复核整个文件。读取和适配器必须响应中断或自行结束，忽略中断且永不完成的外部任务会阻碍关闭。
+- `Adapter.describe` 返回本地已核实的规则及能力摘要，格式见 `revision(target)`，`checkIdentity` 返回当前稳定账号。`perform` 必须只提交一次且禁用透明重试，`handoff` 只交材料，`lookup` 只核对。`Delivery` 含原动作、主体、获批步骤、对象及内容绑定。传入的字节仅属当前步骤，草稿和分步最终提交使用已核实对象。
+- 可信发送方独立保存事件，来源保留后才能逐条确认。`Host.synchronize` 核对来源进度，`inbox` 给出未决原件，`verify` 必须独立核实原始证据，`acknowledge` 只删除已经记账的准确事件。`Receipt/v1` 的必需字段见声明文件。`revision` 为空代表无可靠顺序，不能按本地到达时刻裁决冲突。
+- `SimulatedHost` 默认每次新建产生新授权代次。测试可用 `current(nonce)` 模拟持续在线的监督者，不应从磁盘重新接受旧代次。`SimulatedPlatform` 的 `emit`、`result`、`lost`、`offline`、`accepted` 和各端口的 `checkpoint` 仅用于本机实验。模拟身份、审批与事件均不能当作真实平台凭证。

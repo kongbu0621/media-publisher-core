@@ -1,0 +1,106 @@
+import { randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
+import { digest } from '@kongbu0621/media-platform-specs'
+import { freeze, key } from './contract.js'
+import type { PlannedTarget } from './contract.js'
+import { receipt, type Receipt } from './events.js'
+import { revision, type Adapter, type Delivery } from './execution.js'
+import type { Sender } from './host.js'
+import { all, change, check, database, directory, one, transaction } from './sqlite.js'
+export { SimulatedHost } from './host.js'
+export type { HostOptions } from './host.js'
+
+export interface Simulation {
+  initialize?: boolean
+  lost?: (delivery: Delivery) => boolean
+  offline?: () => boolean
+  accepted?: (delivery: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) => void | Promise<void>
+  result?: (delivery: Delivery) => Partial<Receipt>
+}
+
+const schema = `CREATE TABLE hits(seq INTEGER PRIMARY KEY, op TEXT NOT NULL, id TEXT NOT NULL,
+ subject TEXT NOT NULL, step TEXT NOT NULL, event TEXT, data TEXT NOT NULL) STRICT;
+CREATE TABLE events(event TEXT PRIMARY KEY, data TEXT NOT NULL, seal TEXT NOT NULL,
+ pending INTEGER NOT NULL CHECK(pending IN (0,1))) STRICT`
+type EventRow = { event: string; data: string; seal: string; pending: number }
+function decode(row: EventRow) {
+  const e = receipt(JSON.parse(row.data))
+  check(row.event === e.eventId && row.seal === digest(e), 'DAMAGED_SENDER')
+  return e
+}
+
+/** Independent durable receiver. Every invocation is counted, even a duplicate. */
+export class SimulatedPlatform implements Adapter, Sender {
+  readonly #db: DatabaseSync
+  readonly #options: Simulation
+  constructor(path: string, options: Simulation = {}) {
+    this.#options = options
+    this.#db = database(directory(path), 'receiver.sqlite', schema, options.initialize === true)
+  }
+  close() { this.#db.close() }
+  describe(t: PlannedTarget) { return revision(t) }
+  checkIdentity(t: PlannedTarget) { return t.stableAccountId }
+  hits() {
+    return all<{ data: string }>(this.#db, 'SELECT data FROM hits ORDER BY seq')
+      .map(r => freeze(JSON.parse(r.data) as Delivery))
+  }
+  #record(e: Receipt, pending: boolean) {
+    change(this.#db, 'INSERT INTO events VALUES(?,?,?,?)', e.eventId, JSON.stringify(e), digest(e), Number(pending))
+    check(this.verify(e))
+  }
+  emit(raw: Receipt) {
+    const e = receipt(raw)
+    transaction(this.#db, () => this.#record(e, true))
+  }
+  #hit(d: Delivery, event: string | null) {
+    change(this.#db, 'INSERT INTO hits(op,id,subject,step,event,data) VALUES(?,?,?,?,?,?)',
+      d.operationId, d.targetId, key(d), d.action.step, event, JSON.stringify(d))
+  }
+  async handoff(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
+    signal.throwIfAborted()
+    this.#hit(d, null)
+    await this.#options.accepted?.(d, bytes, signal)
+  }
+  async perform(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
+    signal.throwIfAborted()
+    check(!this.#options.offline?.(), 'OFFLINE')
+    const { platform, stableAccountId, targetId, operationId, action, contentDigest } = d
+    const binding = { platform, stableAccountId, targetId, operationId, action }
+    const final = action.step === 'FINAL_SUBMIT'
+    const e = receipt({
+      ...binding, schema: 'Receipt/v1', eventId: randomUUID(), source: 'local',
+      observedAt: Date.now(), requestRef: operationId, evidenceDigest: digest(binding), revision: 1,
+      status: final ? 'PUBLISHED' : action.step === 'DRAFT' ? 'DRAFTED' : 'UPLOADED',
+      object: final ? null : { ...binding, contentDigest, remoteId: randomUUID(), expiresAt: Number.MAX_SAFE_INTEGER },
+      workId: final ? randomUUID() : null, visibility: final ? d.target.input.fields.visibility! : null,
+      ...this.#options.result?.(d)
+    })
+    const lost = this.#options.lost?.(d) === true
+    transaction(this.#db, () => {
+      this.#hit(d, e.eventId)
+      this.#record(e, !lost)
+    })
+    await this.#options.accepted?.(d, bytes, signal)
+    if (lost) throw Error('RESPONSE_LOST')
+  }
+  async lookup(d: Delivery, signal: AbortSignal) {
+    signal.throwIfAborted()
+    check(!this.#options.offline?.(), 'OFFLINE')
+    const row = one<{ event: string | null }>(this.#db,
+      'SELECT event FROM hits WHERE op=? AND id=? AND subject=? AND step=?',
+      d.operationId, d.targetId, key(d), d.action.step)
+    if (row?.event) change(this.#db, 'UPDATE events SET pending=1 WHERE event=?', row.event)
+  }
+  pending() {
+    return all<EventRow>(this.#db, 'SELECT * FROM events WHERE pending=1 ORDER BY rowid').map(decode)
+  }
+  verify(e: Receipt) {
+    const row = one<EventRow>(this.#db, 'SELECT * FROM events WHERE event=?', e.eventId)
+    return !!row && digest(e) === digest(decode(row))
+  }
+  acknowledge(e: Receipt) {
+    check(this.verify(e))
+    change(this.#db, 'UPDATE events SET pending=0 WHERE event=? AND pending=1', e.eventId)
+    check(one(this.#db, 'SELECT 1 FROM events WHERE event=? AND pending=0', e.eventId))
+  }
+}

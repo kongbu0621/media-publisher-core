@@ -1,0 +1,339 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import type { CleanupReport } from '@kongbu0621/async-resource-scope'
+import { command, copy, exact, freeze, id, integer, key, requireThat } from './contract.js'
+import type { Approval, Command, Plan, PlannedTarget, TargetKey } from './contract.js'
+import {
+  batch, claim, expect, forget, issued, Ledger, live, original, owns, permit,
+  register, save, settle, stop, stored, verifyClaim, view
+} from './ledger.js'
+import type { Claim, ManualReport, Original, TargetView } from './ledger.js'
+import { checkAdapter, delivery, Lifetime, objectsValid } from './execution.js'
+import type { Adapter, Media } from './execution.js'
+import { observe, receipt } from './events.js'
+import type { Checkpoint, Host, Withdrawal } from './host.js'
+import { change, check, one, transaction } from './sqlite.js'
+
+export { createPlan, createPlan as plan, approvalFor, Refusal } from './contract.js'
+export { revision } from './execution.js'
+export type * from './contract.js'
+export type { Host, Checkpoint, Challenge, Reply, Withdrawal, Sender } from './host.js'
+export type { Adapter, Delivery, Media, Reader } from './execution.js'
+export type { Receipt, Result } from './events.js'
+export type { Batch, ManualReport, TargetState, TargetView, Operation, Status } from './ledger.js'
+
+export interface Options {
+  directory: string
+  initialize?: boolean
+  host: Host
+  media: Media
+  adapter: Adapter
+  checkpoint?: (point: 'INTENT' | 'PERMITTED' | 'HANDOFF', targetId: string) => Promise<void> | void
+}
+export interface Execution { target: TargetView; cleanup: CleanupReport }
+
+function access(host: Pick<Host, 'access'>, request: string, purpose: 'READ' | 'STOP' | 'REPORT') {
+  id(request)
+  requireThat(host.access(request, purpose) === true, 'ACCESS_DENIED')
+}
+export function inspect(directory: string, requestId: string, host: Pick<Host, 'access'>) {
+  access(host, requestId, 'READ')
+  const db = new DatabaseSync(join(directory, 'execution.sqlite'), { readOnly: true })
+  try {
+    check(one<{ user_version: number }>(db, 'PRAGMA user_version')?.user_version === 1, 'UNSUPPORTED_STORE')
+    return transaction(db, () => batch(db, requestId), true)
+  } finally { db.close() }
+}
+
+export class Publisher {
+  readonly #store: Ledger
+  readonly #host: Host
+  readonly #adapter: Adapter
+  readonly #media: Media
+  readonly #checkpoint: Options['checkpoint']
+  readonly #active = new Map<string, Lifetime>()
+  readonly #calling = new AsyncLocalStorage<Lifetime>()
+  #closing?: Promise<void>
+  #deciding = false
+  #syncing = false
+  constructor(options: Options) {
+    this.#host = options.host
+    this.#adapter = options.adapter
+    this.#media = options.media
+    this.#checkpoint = options.checkpoint
+    this.#store = new Ledger(options.directory, options.initialize === true)
+  }
+  #open() {
+    requireThat(!this.#closing && !this.#deciding && !this.#syncing, 'CONTROLLER_UNAVAILABLE')
+  }
+  recover() {
+    this.#open()
+    this.#store.recover()
+    this.sync()
+    this.#store.start()
+  }
+  sync() {
+    this.#open()
+    this.#drain()
+  }
+  #drain() {
+    check(!this.#syncing && !this.#deciding, 'REENTRANT_SYNC')
+    this.#syncing = true
+    try {
+      for (const w of this.#host.withdrawals()) this.#stopWithdrawal(w)
+      this.#host.synchronize()
+      for (const raw of this.#host.inbox()) {
+        const e = receipt(raw)
+        check(this.#host.verify(e) === true, 'UNVERIFIED_INBOX')
+        if (this.#store.write(db => observe(db, e))) this.#host.acknowledge(e)
+      }
+    } catch (error) {
+      this.#store.term = undefined
+      throw error
+    } finally { this.#syncing = false }
+  }
+  get(requestId: string) {
+    this.#open()
+    access(this.#host, requestId, 'READ')
+    const db = this.#store.db
+    return transaction(db, () => batch(db, requestId), true)
+  }
+  #load(targetId: string, purpose: 'READ' | 'STOP' | 'REPORT' = 'READ') {
+    const o = original(this.#store.db, targetId)
+    access(this.#host, o.command.requestId, purpose)
+    return o
+  }
+  target(targetId: string) {
+    this.#open()
+    return view(this.#store.db, this.#load(targetId))
+  }
+
+  // Release both local transactions before calling the adapter. No await
+  // between the final synchronous decision and the delivery.
+  #decide<T>(term: string, point: Checkpoint, c: Command, selected: readonly PlannedTarget[],
+    work: (db: DatabaseSync, now: number) => T, start?: (result: T) => void): T {
+    this.#open()
+    this.#store.ready(term)
+    const nonce = randomUUID()
+    const subjects = selected.map(({ platform, stableAccountId }) => ({ platform, stableAccountId }))
+    let called = false, complete = false, open = true
+    let result: T
+    this.#deciding = true
+    try {
+      const returned: unknown = this.#host.decide(freeze({ nonce, point, command: c, subjects }), reply => {
+        requireThat(open && !called, 'INVALID_REPLY')
+        called = true
+        requireThat(reply?.nonce === nonce && reply.allowed === true, 'DENIED')
+        const now = reply.now
+        integer(now)
+        requireThat(now >= c.approval.startsAt && now < c.approval.expiresAt, 'EXPIRED_APPROVAL')
+        for (const target of selected) checkAdapter(this.#adapter, target, now, point === 'LOOKUP')
+        this.#store.ready(term)
+        result = this.#store.write(db => work(db, now))
+        complete = true
+      })
+      if (returned instanceof Promise) {
+        // An async host cannot keep the local decision serialized.
+        void returned.catch(() => undefined)
+      }
+      requireThat(returned === undefined && complete, 'NO_REPLY')
+      this.#store.ready(term)
+    } finally { open = false; this.#deciding = false }
+    start?.(result!)
+    return result!
+  }
+
+  confirm(requestId: string, plan: Plan, approval: Approval) {
+    this.#open()
+    const c = command(requestId, plan, approval)
+    access(this.#host, requestId, 'READ')
+    const record = stored(this.#store.db, requestId)
+    if (record) requireThat(record.command.payloadDigest === c.payloadDigest, 'ID_CONFLICT')
+    else this.#decide(this.#store.ready(), 'REGISTER', c, c.plan.targets, db => register(db, c, false))
+    return this.get(requestId)!
+  }
+  cancel(targetId: string, expected: number) {
+    this.#open()
+    this.#load(targetId, 'STOP')
+    const stopped = this.#store.write(db => {
+      stop(db, original(db, targetId).state, expected, this.#store.term)
+      return original(db, targetId).state.stop!
+    })
+    this.#interrupt(targetId)
+    return freeze(stopped)
+  }
+  withdraw(requestId: string, plan: Plan, approval: Approval, subject: TargetKey) {
+    this.#open()
+    access(this.#host, requestId, 'STOP')
+    const c = command(requestId, plan, approval)
+    const chosen = freeze({ platform: subject.platform, stableAccountId: subject.stableAccountId })
+    requireThat(c.plan.targets.some(t => key(t) === key(chosen)), 'WRONG_SUBJECT')
+    this.#host.withdraw(c, chosen)
+    this.#stopWithdrawal({ command: c, subject: chosen })
+  }
+  #stopWithdrawal(w: Withdrawal) {
+    const { requestId, plan, approval } = w.command
+    const c = command(requestId, plan, approval)
+    const index = c.plan.targets.findIndex(t => key(t) === key(w.subject))
+    requireThat(index >= 0, 'WRONG_SUBJECT')
+    const stopped = this.#store.write(db => {
+      const r = register(db, c, true)
+      if (!r.batchId) return
+      const t = original(db, r.ids[index]!).state
+      check(key(t) === key(w.subject))
+      stop(db, t, t.version, this.#store.term)
+      return t.targetId
+    })
+    if (stopped) this.#interrupt(stopped)
+    this.#host.confirmStop(w)
+  }
+  reportManual(targetId: string, report: ManualReport) {
+    this.#open()
+    this.#load(targetId, 'REPORT')
+    const data = copy(report)
+    exact(data, 'source work time')
+    id(data.source)
+    id(data.work)
+    integer(data.time)
+    this.#store.write(db => {
+      const t = original(db, targetId).state
+      requireThat(t.state === 'HANDOFF' || t.state === 'UNKNOWN', 'NOT_REPORTABLE')
+      const values = [targetId, data.source, data.work, data.time]
+      db.prepare('INSERT OR IGNORE INTO reports VALUES(?,?,?,?)').run(...values)
+      check(one(db, 'SELECT 1 FROM reports WHERE id=? AND source=? AND work=? AND time=?', ...values))
+    })
+  }
+  async run(targetId: string, expected: number) {
+    return this.#use(targetId, expected, 'RUN')
+  }
+  async beginHandoff(targetId: string, expected: number) {
+    return this.#use(targetId, expected, 'HANDOFF')
+  }
+  async reconcile(targetId: string, expected = this.target(targetId).version) {
+    return this.#use(targetId, expected, 'VERIFY_ONLY')
+  }
+  async #use(targetId: string, expected: number, mode: 'RUN' | 'HANDOFF' | 'VERIFY_ONLY'): Promise<Execution> {
+    this.#open()
+    const term = this.#store.ready()
+    requireThat(!this.#active.has(targetId), 'ALREADY_ACTIVE')
+    const o = this.#load(targetId)
+    expect(o.state, expected)
+    requireThat(view(this.#store.db, o).next === mode, 'NOT_RUNNABLE')
+    if (mode !== 'VERIFY_ONLY') owns(this.#store.db, o)
+    const life = new Lifetime()
+    this.#active.set(targetId, life)
+    const errors: unknown[] = []
+    const done = Promise.withResolvers<void>()
+    try {
+      this.#calling.run(life, () => {
+        life.scope.task('borrowers', async () => {
+          try { await this.#execute(life, o, term, mode, errors) }
+          catch (error) { errors.push(error) }
+          finally { done.resolve() }
+        }, 100)
+      })
+      await done.promise
+      const cleanup = await this.#calling.run(life, () => life.scope.close())
+      if (cleanup.length) {
+        try {
+          this.#store.write(db => {
+            for (const failure of cleanup)
+              change(db, 'INSERT INTO cleanup VALUES(?,?,?)', targetId, life.operationId, failure.resource)
+          })
+        } catch (error) { errors.push(error) }
+        if (errors.length) errors.push(...cleanup.map(f => f.error))
+      }
+      if (errors.length > 1) throw new AggregateError(errors, 'EXECUTION_FAILED')
+      if (errors.length) throw errors[0]
+      return { target: view(this.#store.db, this.#load(targetId)), cleanup }
+    } finally {
+      this.#active.delete(targetId)
+      life.finished.resolve()
+    }
+  }
+
+  async #execute(life: Lifetime, o: Original, term: string, mode: string, errors: unknown[]) {
+    const { state: t, command: c, target } = o
+    const { targetId, version } = t
+    const manual = mode === 'HANDOFF'
+    const lookup = mode === 'VERIFY_ONLY'
+    let owner: Claim | undefined, pending: Promise<void> | undefined
+    const current = (db: DatabaseSync, now: number) => {
+      const loaded = original(db, targetId)
+      check(loaded.command.payloadDigest === c.payloadDigest, 'CHANGED_COMMAND')
+      if (!lookup) objectsValid(loaded.state.objects, now)
+      return loaded
+    }
+    try {
+      if (lookup) {
+        this.#decide(term, 'LOOKUP', c, [target], (db, now) => {
+          const record = current(db, now)
+          expect(record.state, version)
+          const op = issued(record.state)
+          requireThat(op && (op.permit || op.action.step === 'HANDOFF'), 'NO_LOOKUP')
+          life.operationId = op.operationId
+          return delivery(record, op.operationId)
+        }, d => { pending = this.#adapter.lookup(d, life.signal) })
+      } else {
+        const bytes = await life.material(this.#media, target, target.steps[t.operations.length]!)
+        life.signal.throwIfAborted()
+        const token = this.#decide(term, manual ? 'HANDOFF' : 'CLAIM', c, [target], (db, now) =>
+          claim(db, current(db, now), version, term, manual), v => { owner = v; life.operationId = v.op })
+        if (!manual) {
+          await this.#checkpoint?.('INTENT', targetId)
+          life.signal.throwIfAborted()
+          this.#decide(term, 'PERMIT', c, [target], (db, now) => permit(db, current(db, now), token))
+        }
+        await this.#checkpoint?.(manual ? 'HANDOFF' : 'PERMITTED', targetId)
+        life.signal.throwIfAborted()
+        this.#decide(term, manual ? 'DISPLAY' : 'DELIVER', c, [target], (db, now) => {
+          const record = current(db, now)
+          verifyClaim(db, record, token, manual, !manual)
+          return delivery(record, token.op)
+        }, d => {
+          pending = manual ? this.#adapter.handoff(d, bytes, life.signal) :
+            this.#adapter.perform(d, bytes, life.signal)
+        })
+      }
+    } catch (error) { errors.push(error) }
+    if (pending) {
+      try { await pending } catch (error) { errors.push(error) }
+    }
+    if (pending || owner) {
+      try { this.#drain() } catch (error) { errors.push(error) }
+    }
+    if (!manual && owner) this.#finish(owner)
+  }
+
+  #finish(owner: Claim) {
+    this.#store.write(db => {
+      const t = original(db, owner.id).state
+      const op = issued(t)
+      if (op?.operationId !== owner.op || op.status !== 'IN_FLIGHT') return
+      const unsent = !op.permit && this.#store.term === owner.term && live(db, owner) && t.version === owner.version
+      settle(t, unsent ? 'NOT_SENT' : 'UNKNOWN')
+      forget(db, owner.id)
+      save(db, t)
+    })
+  }
+
+  #interrupt(id: string) {
+    const life = this.#active.get(id)
+    if (life) void this.#calling.run(life, () => life.scope.close())
+  }
+
+  close(): Promise<void> {
+    const caller = this.#calling.getStore()
+    // A borrower or disposer waiting on its own controller creates a cycle.
+    requireThat(!caller || ![...this.#active.values()].includes(caller), 'REENTRANT_CLOSE')
+    requireThat(!this.#deciding && !this.#syncing, 'CONTROLLER_UNAVAILABLE')
+    if (!this.#closing) {
+      const lives = [...this.#active.values()]
+      this.#closing = Promise.all(lives.map(l => l.finished.promise)).then(() => this.#store.close())
+      for (const id of this.#active.keys()) this.#interrupt(id)
+    }
+    return this.#closing
+  }
+}

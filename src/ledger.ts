@@ -1,0 +1,409 @@
+import { randomUUID } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
+import { join } from 'node:path'
+import { digest } from '@kongbu0621/media-platform-specs'
+import { freeze, id, integer, key, Refusal, requireThat } from './contract.js'
+import type { Action, Command, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
+import type { Receipt } from './events.js'
+import { all, change, check, database, directory, one, transaction } from './sqlite.js'
+
+const schema = `
+CREATE TABLE commands(
+ request TEXT PRIMARY KEY, approval TEXT UNIQUE NOT NULL, batch TEXT UNIQUE,
+ data TEXT NOT NULL, seal TEXT NOT NULL
+) STRICT;
+CREATE TABLE targets(
+ id TEXT PRIMARY KEY, request TEXT NOT NULL REFERENCES commands(request), subject TEXT NOT NULL,
+ asset TEXT NOT NULL, prior TEXT UNIQUE REFERENCES targets(id),
+ version INTEGER NOT NULL CHECK(version BETWEEN 0 AND 9007199254740991),
+ state TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(request,subject)
+) STRICT;
+CREATE UNIQUE INDEX roots ON targets(subject,asset) WHERE prior IS NULL;
+CREATE INDEX lineage ON targets(subject,asset);
+CREATE TABLE guards(subject TEXT, asset TEXT, owner TEXT NOT NULL UNIQUE REFERENCES targets(id),
+ PRIMARY KEY(subject,asset)) STRICT;
+CREATE TABLE history(id TEXT REFERENCES targets(id), version INTEGER, seal TEXT NOT NULL,
+ PRIMARY KEY(id,version)) STRICT;
+CREATE TABLE actions(op TEXT PRIMARY KEY, id TEXT NOT NULL REFERENCES targets(id),
+ step TEXT NOT NULL, slot INTEGER NOT NULL, part INTEGER NOT NULL, claimed INTEGER NOT NULL,
+ UNIQUE(id,step,slot,part), UNIQUE(op,id)) STRICT;
+CREATE UNIQUE INDEX finals ON actions(id) WHERE step='FINAL_SUBMIT';
+CREATE TABLE permits(op TEXT PRIMARY KEY REFERENCES actions(op), token TEXT NOT NULL UNIQUE) STRICT;
+CREATE TABLE decisions(id TEXT REFERENCES targets(id), kind TEXT, version INTEGER NOT NULL,
+ value TEXT NOT NULL, PRIMARY KEY(id,kind)) STRICT;
+CREATE TABLE observations(event TEXT PRIMARY KEY, id TEXT NOT NULL, op TEXT NOT NULL, subject TEXT NOT NULL,
+ work TEXT, body TEXT NOT NULL, seal TEXT NOT NULL, FOREIGN KEY(op,id) REFERENCES actions(op,id)) STRICT;
+CREATE INDEX by_work ON observations(subject,work);
+CREATE INDEX by_operation ON observations(op);
+CREATE TABLE proofs(op TEXT PRIMARY KEY REFERENCES actions(op), subject TEXT NOT NULL,
+ work TEXT NOT NULL, event TEXT NOT NULL REFERENCES observations(event), UNIQUE(subject,work)) STRICT;
+CREATE TABLE reports(id TEXT REFERENCES targets(id), source TEXT, work TEXT, time INTEGER,
+ PRIMARY KEY(id,source,work,time)) STRICT;
+CREATE TABLE cleanup(id TEXT REFERENCES targets(id), op TEXT, resource TEXT NOT NULL) STRICT;
+`
+
+export type Status = 'QUEUED' | 'HANDOFF_PENDING' | 'HANDOFF' | 'IN_FLIGHT' | 'UNKNOWN' |
+  'CANCELLED' | 'NOT_SENT' | 'REJECTED' | 'UPLOADED' | 'DRAFTED' | 'ACCEPTED' |
+  'REVIEWING' | 'SCHEDULED' | 'PUBLISHED'
+export interface Operation {
+  operationId: string
+  action: Action
+  claimed: number
+  permit: string | null
+  status: Status
+  latest: Receipt | null
+}
+export interface TargetState extends TargetKey {
+  targetId: string
+  requestId: string
+  version: number
+  state: Status
+  stopped: boolean
+  disputed: boolean
+  operations: Operation[]
+  objects: RemoteObject[]
+  stop: { version: number; state: Status } | null
+}
+export interface ManualReport { source: string; work: string; time: number }
+export interface TargetView extends TargetState {
+  reports: ManualReport[]
+  observations: Receipt[]
+  cleanup: { op: string | null; resource: string }[]
+  verified: boolean
+  effect: 'MATCH' | 'MISMATCH' | 'UNVERIFIED'
+  next: 'RUN' | 'HANDOFF' | 'VERIFY_ONLY' | 'NONE'
+}
+export interface Batch {
+  requestId: string
+  batchId: string | null
+  status: 'WITHDRAWN' | 'REGISTERED'
+  planDigest: string
+  targets: TargetView[]
+  verified: number
+  matched: number
+}
+export interface RecordSet { command: Command; batchId: string | null; ids: string[] }
+export interface Original { state: TargetState; command: Command; target: PlannedTarget }
+export interface Claim { id: string; op: string; token: string; term: string; version: number }
+
+export function version(v: number, room = 0) {
+  integer(v)
+  requireThat(v <= Number.MAX_SAFE_INTEGER - room, 'VERSION_LIMIT')
+}
+export function expect(t: TargetState, expected: number, room = 0) {
+  version(expected, room)
+  requireThat(t.version === expected, 'VERSION_CONFLICT')
+}
+export function issued(t: TargetState) {
+  return t.operations.at(-1)
+}
+export function asset(o: Original) { return o.command.plan.video.sha256 }
+
+interface CommandRow { request: string; approval: string; batch: string | null; data: string; seal: string }
+interface Row {
+  id: string; request: string; subject: string; asset: string; prior: string | null;
+  version: number; state: Status; body: string
+}
+
+export function stored(db: DatabaseSync, request: string): RecordSet | undefined {
+  const row = one<CommandRow>(db, 'SELECT * FROM commands WHERE request=?', request)
+  if (!row) return
+  const r = JSON.parse(row.data) as RecordSet
+  const { command: c, ids, batchId } = r
+  check(row.seal === digest(r) && row.approval === c.approval.approvalId && request === c.requestId &&
+    batchId === row.batch && c.plan.schema === 'Plan/v1' && c.approval.schema === 'Approval/v1' &&
+    ids.length === (batchId === null ? 0 : c.plan.targets.length) && new Set(ids).size === ids.length,
+    'COMMAND_MISMATCH')
+  return freeze(r)
+}
+
+function verifyFacts(db: DatabaseSync, t: TargetState) {
+  const actions = all<{ op: string; step: string; slot: number; part: number; claimed: number; token: string | null }>(db,
+    'SELECT a.*,p.token FROM actions a LEFT JOIN permits p USING(op) WHERE a.id=? ORDER BY a.claimed', t.targetId)
+  check(actions.length === t.operations.length, 'ACTION_MISMATCH')
+  for (const [i, op] of t.operations.entries()) {
+    const a = actions[i]!
+    check(a.op === op.operationId && a.step === op.action.step && a.slot === op.action.slot &&
+      a.part === op.action.partId && a.claimed === op.claimed && a.token === op.permit, 'ACTION_MISMATCH')
+    if (op.latest) {
+      const event = one<{ body: string; seal: string }>(db, 'SELECT body,seal FROM observations WHERE id=? AND op=? AND event=?',
+        t.targetId, a.op, op.latest.eventId)
+      check(event && event.seal === digest(op.latest) && event.seal === digest(JSON.parse(event.body)), 'MISSING_OBSERVATION')
+    }
+    if (op.status === 'PUBLISHED') {
+      check(op.latest?.status === 'PUBLISHED' && one(db,
+        `SELECT 1 FROM proofs p JOIN observations e ON e.event=p.event AND e.op=p.op
+        AND p.subject=e.subject AND p.work=e.work WHERE p.op=? AND p.subject=? AND p.work=?
+        AND json_extract(e.body,'$.status')='PUBLISHED'`,
+        a.op, key(t), op.latest.workId), 'MISSING_PROOF')
+    }
+  }
+  const manual = t.operations.find(a => a.action.step === 'HANDOFF')
+  const decisions = all<{ kind: string; version: number; value: string }>(db, 'SELECT * FROM decisions WHERE id=?', t.targetId)
+  check(t.stopped === !!t.stop && decisions.length === Number(!!t.stop) + Number(!!manual), 'DECISION_MISMATCH')
+  if (t.stop) check(decisions.some(d => d.kind === 'STOP' && d.version === t.stop!.version &&
+    d.value === t.stop!.state && d.version <= t.version), 'STOP_MISMATCH')
+  if (manual) check(decisions.some(d => d.kind === 'HANDOFF' && d.version === manual.claimed &&
+    d.value === manual.operationId), 'HANDOFF_MISMATCH')
+  if (t.state === 'CANCELLED') check(t.stop && !actions.length, 'INVALID_CANCELLATION')
+  if (actions.length) check(t.state === issued(t)?.status, 'STATE_MISMATCH')
+}
+
+export function original(db: DatabaseSync, targetId: string, known?: RecordSet): Original {
+  id(targetId)
+  const row = one<Row>(db, 'SELECT * FROM targets WHERE id=?', targetId)
+  requireThat(row, 'NOT_FOUND')
+  const r = known ?? stored(db, row.request)
+  const t = JSON.parse(row.body) as TargetState
+  const target = r?.command.plan.targets[r.ids.indexOf(targetId)]
+  const tip = one<{ version: number; seal: string }>(db,
+    'SELECT * FROM history WHERE id=? ORDER BY version DESC LIMIT 1', targetId)
+  check(target && r?.batchId && t.requestId === r.command.requestId &&
+    t.targetId === row.id && row.request === t.requestId && row.subject === key(t) &&
+    row.subject === key(target) && row.asset === r.command.plan.video.sha256 &&
+    row.prior === (target.input.previous?.targetId ?? null) && t.state === row.state &&
+    t.version === row.version && tip?.version === t.version && tip.seal === digest(t), 'HISTORY_MISMATCH')
+  for (const [index, op] of t.operations.entries()) {
+    const action = target.steps[index]
+    check(action && digest(action) === digest(op.action), 'ACTION_MISMATCH')
+  }
+  if (!t.operations.length && !t.stopped)
+    check(t.state === (target.input.mode === 'MANUAL' ? 'HANDOFF_PENDING' : 'QUEUED'), 'STATE_MISMATCH')
+  verifyFacts(db, t)
+  return { state: t, command: r.command, target }
+}
+
+export function view(db: DatabaseSync, o: Original): TargetView {
+  const t = o.state
+  const latest = issued(t)?.latest
+  const verified = !t.disputed && t.state === 'PUBLISHED'
+  const effect = !verified || !latest?.visibility ? 'UNVERIFIED' :
+    latest.visibility === o.target.input.fields.visibility ? 'MATCH' : 'MISMATCH'
+  const next = t.disputed || ['HANDOFF', 'UNKNOWN', 'IN_FLIGHT', 'REVIEWING', 'ACCEPTED', 'SCHEDULED'].includes(t.state)
+    ? 'VERIFY_ONLY' : t.stopped ? 'NONE' : t.state === 'HANDOFF_PENDING' ? 'HANDOFF' :
+      ['QUEUED', 'UPLOADED', 'DRAFTED'].includes(t.state) && t.operations.length < o.target.steps.length ? 'RUN' : 'NONE'
+  const observations = all<{ body: string; seal: string }>(db, 'SELECT body,seal FROM observations WHERE id=? ORDER BY rowid', t.targetId)
+    .map(row => { const e = JSON.parse(row.body) as Receipt; check(digest(e) === row.seal); return e })
+  return freeze({
+    ...t, verified, effect, next, observations,
+    reports: all<ManualReport>(db, 'SELECT source,work,time FROM reports WHERE id=? ORDER BY rowid', t.targetId),
+    cleanup: all<{ op: string | null; resource: string }>(db, 'SELECT op,resource FROM cleanup WHERE id=? ORDER BY rowid', t.targetId)
+  })
+}
+export function batch(db: DatabaseSync, requestId: string): Batch | null {
+  id(requestId)
+  const r = stored(db, requestId)
+  if (!r) return null
+  const targets = r.ids.map(targetId => view(db, original(db, targetId, r)))
+  return freeze({
+    requestId, batchId: r.batchId, status: r.batchId === null ? 'WITHDRAWN' : 'REGISTERED',
+    planDigest: r.command.plan.planDigest, targets, verified: targets.filter(t => t.verified).length,
+    matched: targets.filter(t => t.effect === 'MATCH').length
+  })
+}
+
+// Only this connection may write the execution database. A separate SQLite
+// lock keeps network time out of transactions and dies with the process.
+export class Ledger {
+  readonly db: DatabaseSync
+  readonly #lock: DatabaseSync
+  term: string | undefined
+  constructor(path: string, initialize: boolean) {
+    const dir = directory(path)
+    this.#lock = new DatabaseSync(join(dir, 'controller.sqlite'))
+    try {
+      try { this.#lock.exec('BEGIN IMMEDIATE') }
+      catch (cause) { throw new Error('CONTROLLER_BUSY', { cause }) }
+      this.db = database(dir, 'execution.sqlite', schema, initialize)
+      try {
+        this.db.exec('CREATE TEMP TABLE live(id TEXT PRIMARY KEY, op TEXT UNIQUE NOT NULL, token TEXT NOT NULL, term TEXT NOT NULL, version INTEGER NOT NULL) STRICT')
+      } catch (e) { this.db.close(); throw e }
+    } catch (error) {
+      this.#lock.close()
+      throw error
+    }
+  }
+  close() {
+    this.term = undefined
+    try { this.db.close() } finally { this.#lock.close() }
+  }
+  ready(term = this.term): string {
+    requireThat(term && term === this.term && this.#lock.isTransaction, 'RECOVERY_REQUIRED')
+    return term
+  }
+  write<T>(fn: (db: DatabaseSync) => T): T {
+    check(this.#lock.isTransaction, 'NO_CONTROL')
+    try { return transaction(this.db, () => fn(this.db)) }
+    catch (error) {
+      if (!(error instanceof Refusal)) this.term = undefined
+      throw error
+    }
+  }
+  recover() {
+    this.term = undefined
+    this.write(db => {
+      db.exec('DELETE FROM live')
+      const active = all<{ id: string }>(db, "SELECT id FROM targets WHERE state='IN_FLIGHT'")
+      for (const { id } of active) {
+        const t = original(db, id).state
+        settle(t, 'UNKNOWN')
+        save(db, t)
+      }
+      check(!one(db, "SELECT 1 FROM live") && !one(db, "SELECT 1 FROM targets WHERE state='IN_FLIGHT'"), 'INCOMPLETE_RECOVERY')
+      for (const row of active) check(original(db, row.id).state.state === 'UNKNOWN')
+    })
+  }
+  start() { this.term = randomUUID() }
+}
+
+export function settle(t: TargetState, state: Status) {
+  const op = issued(t)
+  check(op)
+  t.state = op.status = state
+}
+export function save(db: DatabaseSync, t: TargetState) {
+  version(t.version, 1)
+  const old = t.version++
+  change(db, 'UPDATE targets SET version=?,state=?,body=? WHERE id=? AND version=?',
+    t.version, t.state, JSON.stringify(t), t.targetId, old)
+  change(db, 'INSERT INTO history VALUES(?,?,?)', t.targetId, t.version, digest(t))
+  check(digest(original(db, t.targetId).state) === digest(t), 'INCOMPLETE_UPDATE')
+}
+export function owns(db: DatabaseSync, o: Original) {
+  const t = o.state
+  requireThat(!one(db, `SELECT 1 FROM observations e JOIN targets t ON e.id=t.id
+    WHERE t.subject=? AND t.asset=? AND json_extract(e.body,'$.status')='PUBLISHED'`, key(t), asset(o)) &&
+    !t.disputed &&
+    one(db, 'SELECT 1 FROM guards WHERE owner=? AND subject=? AND asset=?', t.targetId, key(t), asset(o)) &&
+    !one(db, 'SELECT 1 FROM targets WHERE prior=?', t.targetId) &&
+    !one(db, `SELECT 1 FROM targets WHERE subject=? AND asset=? AND
+       (json_extract(body,'$.disputed') OR state='PUBLISHED')`, key(t), asset(o)), 'WORK_PROTECTED')
+}
+export function live(db: DatabaseSync, c: Claim): boolean {
+  return !!one(db, 'SELECT 1 FROM live WHERE id=? AND op=? AND version=? AND term=? AND token=?',
+    c.id, c.op, c.version, c.term, c.token)
+}
+export function forget(db: DatabaseSync, id: string) {
+  db.prepare('DELETE FROM live WHERE id=?').run(id)
+  check(!one(db, 'SELECT 1 FROM live WHERE id=?', id), 'STALE_CLAIM')
+}
+
+function transfer(db: DatabaseSync, target: PlannedTarget, video: string): string | null {
+  const prior = target.input.previous
+  if (!prior) {
+    requireThat(!one(db, 'SELECT 1 FROM targets WHERE subject=? AND asset=?', key(target), video), 'DUPLICATE_WORK')
+    return null
+  }
+  const old = original(db, prior.targetId)
+  const t = old.state
+  expect(t, prior.version)
+  owns(db, old)
+  // A new cover can replace an already uploaded one. Never reuse it
+  // for the new bytes, drop an existing draft, or restart the video.
+  const replaced = target.files[1] && old.target.files[1] &&
+    target.files[1].sha256 !== old.target.files[1].sha256
+  const reusable = replaced ? t.objects.filter(obj => obj.action.slot !== 2) : t.objects
+  requireThat(t.stopped && key(t) === key(target) && video === asset(old) &&
+    ['CANCELLED', 'NOT_SENT', 'REJECTED', 'UPLOADED', 'DRAFTED'].includes(t.state) &&
+    !t.operations.some(op => op.action.step === 'HANDOFF') &&
+    (!t.objects.length || digest(target.input.profile.selector) === digest(old.target.input.profile.selector)) &&
+    digest(reusable) === digest(prior.reuse), 'TRANSFER_BLOCKED')
+  return prior.targetId
+}
+
+export function register(db: DatabaseSync, c: Command, withdrawn: boolean): RecordSet {
+  const request = c.requestId
+  const existing = stored(db, request)
+  if (existing) {
+    requireThat(existing.command.payloadDigest === c.payloadDigest, 'ID_CONFLICT')
+    return existing
+  }
+  requireThat(!one(db, 'SELECT 1 FROM commands WHERE approval=?', c.approval.approvalId), 'ID_CONFLICT')
+  const ids = withdrawn ? [] : c.plan.targets.map(() => randomUUID())
+  const r = { command: c, batchId: withdrawn ? null : randomUUID(), ids }
+  change(db, 'INSERT INTO commands VALUES(?,?,?,?,?)', request, c.approval.approvalId, r.batchId, JSON.stringify(r), digest(r))
+  const video = c.plan.video.sha256
+  const initial: TargetState[] = []
+  for (const [index, targetId] of ids.entries()) {
+    const target = c.plan.targets[index]!
+    const prior = transfer(db, target, video)
+    const subject = key(target)
+    const t: TargetState = {
+      targetId, requestId: request, platform: target.platform, stableAccountId: target.stableAccountId,
+      version: 0, state: target.input.mode === 'MANUAL' ? 'HANDOFF_PENDING' : 'QUEUED',
+      stopped: false, disputed: false, operations: [], objects: [...(target.input.previous?.reuse ?? [])], stop: null
+    }
+    change(db, 'INSERT INTO targets VALUES(?,?,?,?,?,?,?,?)', targetId, request, subject, video, prior, 0, t.state, JSON.stringify(t))
+    change(db, 'INSERT INTO history VALUES(?,?,?)', targetId, 0, digest(t))
+    if (prior) change(db, 'UPDATE guards SET owner=? WHERE subject=? AND asset=? AND owner=?', targetId, subject, video, prior)
+    else change(db, 'INSERT INTO guards VALUES(?,?,?)', subject, video, targetId)
+    initial.push(t)
+  }
+  const saved = stored(db, request)
+  check(saved && digest(saved) === digest(r) &&
+    all(db, 'SELECT id FROM targets WHERE request=?', request).length === ids.length, 'INCOMPLETE_BATCH')
+  for (const t of initial) {
+    const o = original(db, t.targetId, saved)
+    check(digest(o.state) === digest(t) && one(db,
+      'SELECT 1 FROM guards WHERE subject=? AND asset=? AND owner=?', key(t), video, t.targetId), 'INCOMPLETE_BATCH')
+  }
+  return saved
+}
+
+export function stop(db: DatabaseSync, t: TargetState, expected: number, term?: string) {
+  version(expected)
+  if (t.stopped) return
+  expect(t, expected, 1)
+  const current = issued(t)
+  if (!current) t.state = !t.objects.length ? 'CANCELLED' :
+    t.objects.at(-1)?.action.step === 'DRAFT' ? 'DRAFTED' : 'UPLOADED'
+  if (current?.status === 'IN_FLIGHT' && !current.permit) {
+    const proof = term && one(db, 'SELECT 1 FROM live WHERE id=? AND op=? AND version=? AND term=?',
+      t.targetId, current.operationId, t.version, term)
+    settle(t, proof ? 'NOT_SENT' : 'UNKNOWN')
+  }
+  forget(db, t.targetId)
+  t.stopped = true
+  t.stop = { version: t.version + 1, state: t.state }
+  change(db, "INSERT INTO decisions VALUES(?,'STOP',?,?)", t.targetId, t.stop.version, t.stop.state)
+  save(db, t)
+}
+
+export function claim(db: DatabaseSync, o: Original, expected: number, term: string, manual: boolean): Claim {
+  const { state: t, target } = o
+  expect(t, expected, manual ? 3 : 5)
+  owns(db, o)
+  requireThat(!t.stopped && (manual ? t.state === 'HANDOFF_PENDING' :
+    ['QUEUED', 'UPLOADED', 'DRAFTED'].includes(t.state)), 'NOT_RUNNABLE')
+  const a = target.steps[t.operations.length]
+  requireThat(a && (a.step === 'HANDOFF') === manual, 'WRONG_STEP')
+  const c = { id: t.targetId, op: randomUUID(), token: randomUUID(), version: t.version + 1, term }
+  change(db, 'INSERT INTO actions VALUES(?,?,?,?,?,?)', c.op, c.id, a.step, a.slot, a.partId, c.version)
+  t.state = manual ? 'HANDOFF' : 'IN_FLIGHT'
+  t.operations.push({ operationId: c.op, action: a, claimed: c.version, permit: null, status: t.state, latest: null })
+  if (manual) change(db, "INSERT INTO decisions VALUES(?,'HANDOFF',?,?)", c.id, c.version, c.op)
+  else change(db, 'INSERT INTO live VALUES(?,?,?,?,?)', c.id, c.op, c.token, c.term, c.version)
+  save(db, t)
+  check(manual || live(db, c), 'INCOMPLETE_CLAIM')
+  owns(db, original(db, c.id))
+  return c
+}
+
+export function verifyClaim(db: DatabaseSync, o: Original, c: Claim, manual: boolean, permitted: boolean) {
+  const t = o.state, op = issued(t)
+  owns(db, o)
+  requireThat(!t.stopped && c.id === t.targetId && c.version === t.version && op?.operationId === c.op &&
+    t.state === (manual ? 'HANDOFF' : 'IN_FLIGHT') && op.permit === (permitted ? c.token : null) &&
+    (manual || live(db, c)), 'INVALID_CLAIM')
+  return op
+}
+export function permit(db: DatabaseSync, o: Original, c: Claim) {
+  const op = verifyClaim(db, o, c, false, false)
+  change(db, 'INSERT INTO permits VALUES(?,?)', c.op, c.token)
+  op.permit = c.token
+  // The permit is part of this claim. It does not grant a second attempt.
+  const t = o.state
+  change(db, 'UPDATE targets SET body=? WHERE id=? AND version=?', JSON.stringify(t), c.id, c.version)
+  change(db, 'UPDATE history SET seal=? WHERE id=? AND version=?', digest(t), c.id, c.version)
+  verifyClaim(db, original(db, c.id), c, false, true)
+}
