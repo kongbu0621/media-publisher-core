@@ -29,7 +29,8 @@ for (const [point, permits, hits, before, after] of [
   ['witness', 2, 1, 'IN_FLIGHT', 'UNKNOWN'],
   ['PERMITTED', 2, 1, 'IN_FLIGHT', 'UNKNOWN'], ['received', 2, 2, 'IN_FLIGHT', 'UNKNOWN'],
   ['RETAINED', 2, 2, 'IN_FLIGHT', 'PUBLISHED'], ['STAGED', 2, 2, 'IN_FLIGHT', 'PUBLISHED'],
-  ['ACK', 2, 2, 'PUBLISHED', 'PUBLISHED']
+  ['ACK', 2, 2, 'PUBLISHED', 'PUBLISHED'],
+  ...['receiver', 'source', 'host'].map(role => ['progress-' + role, 2, 2, 'IN_FLIGHT', 'PUBLISHED'])
 ]) test('T06 T07 T35 T54 T59 SIGKILL at ' + point, t => {
   const dir = directory(t)
   run(dir, point, true)
@@ -40,6 +41,10 @@ for (const [point, permits, hits, before, after] of [
     const last = i === 4 || point === 'before'
     assert.deepEqual(run(dir, last ? 'resolve' : 'resume'), ['PUBLISHED', last && point === 'received' ? 'PUBLISHED' : after])
     check(dir, point === 'INTENT' ? 1 : 2, point === 'before' ? 2 : hits)
+    const stamps = sql(dir, 'SELECT * FROM witness', 'simulation-progress')
+    assert.equal(stamps.length, 3)
+    for (const row of stamps)
+      assert.equal(sql(dir, 'SELECT current FROM continuity', row.singleton)[0].current, row.stamp)
     const proofs = sql(dir, 'SELECT op FROM proofs')
     assert.equal(proofs.length, after === 'PUBLISHED' || last && point === 'received' ? 2 : 1)
     assert.equal(sql(dir, 'SELECT * FROM observations').length, proofs.length)

@@ -29,7 +29,7 @@ try {
 }
 ```
 
-可直接运行包内的 `examples/local.mjs`。控制、执行和提交进度三个文件必须配套保存。缺失、错配、执行库单独回退或旧版开发库只能先[只读核对](DATABASE.md)。执行库与模拟来源库使用 SQLite 格式 v2。`inspect` 仍支持 v1，只反映所读文件的内容，无法证明快照最新。不得据此恢复外发或重新初始化。宿主和适配器由调用方拥有。每个控制器只负责自己取得的执行库、写锁、借用任务和读取器。
+可直接运行包内的 `examples/local.mjs`。控制、执行和提交进度三个文件必须配套保存。缺失、错配、执行库单独回退或旧版开发库只能先[只读核对](DATABASE.md)。执行库保持 SQLite 格式 v2。模拟宿主、来源与接收端还须保留各自目录中的 `simulation-progress.sqlite`。旧版模拟文件没有这份进度，打开时会报告 `UNSUPPORTED_STORE`，不会自动迁移。`inspect` 仍支持 v1，只反映所读文件的内容，无法证明快照最新。不得据此恢复外发或重新初始化。宿主和适配器由调用方拥有。每个控制器只负责自己取得的执行库、写锁、借用任务和读取器。
 
 - `createPlan(input)` 也导出为 `/engine` 的 `plan`。输入含唯一视频、非空目标集合及 UTC 毫秒 `asOf`。素材含 `sha256`、`byteLength`、主流索引 `primary` 和完整检测报告 `report`。每个目标沿用预演的 `profile`、`capabilities`、最终 `fields` 和可选 `cover`，必须明确 `fields.visibility` 及 `mode`。缺失与空值分别处理。未定义的字段、非法主体及非规范摘要会抛错。
 - `DIRECT` 一次调用提交全部素材。`MANUAL` 只在本人要求时交接。两者要求请求含 `UPLOAD` 与 `SUBMIT`。`STAGED` 允许仅上传或上传后提交。`parts` 可省略，或按视频、封面顺序各列一组正整数字节长度，空组代表整件，分片须恰好覆盖文件。`draft: true` 显式增加草稿步骤。计划不发起定时动作。
@@ -66,4 +66,5 @@ try {
 - `Media.open(file, signal)` 返回本次借用独有的读取器。`read()` 提供完整字节，`close()` 释放。当前实现持有内存快照，每次上传分片也复核整个文件。读取和适配器必须响应中断或自行结束，忽略中断且永不完成的外部任务会阻碍关闭。
 - `Adapter.describe` 返回本地已核实的规则及能力摘要，格式见 `revision(target)`，`checkIdentity` 返回当前稳定账号。`perform` 必须只提交一次且禁用透明重试，`handoff` 只交材料，`lookup` 只核对。`Delivery` 含原动作、主体、获批步骤、对象及内容绑定。传入的字节仅属当前步骤，草稿和分步最终提交使用已核实对象。
 - 可信发送方独立保存事件，来源保留后才能逐条确认。`Host.synchronize` 核对来源进度，`inbox` 给出未决原件，`verify` 必须独立核实原始证据，`acknowledge` 只删除已经记账的准确事件。`Receipt/v1` 的必需字段见声明文件。`revision` 为空代表无可靠顺序，不能按本地到达时刻裁决冲突。
-- `SimulatedHost` 默认每次新建产生新授权代次。撤权或撤回未确认时，按原请求、主体和操作重试。只要来源库保存了暂停记录，其他连接和重启的执行者也会拒绝新外发。若撤销记录与原请求的独立摘要不符，`REVOCATION_MISMATCH` 会阻止相关操作，详见[数据库说明](DATABASE.md)。测试可用 `current(nonce)` 模拟持续在线的监督者，不应从磁盘重新接受旧代次。`SimulatedPlatform` 的 `emit`、`result`、`lost`、`offline`、`accepted` 和各端口的 `checkpoint` 仅用于本机实验。模拟身份、审批与事件均不能当作真实平台凭证。
+- `SimulatedHost` 默认每次新建产生新授权代次。即使因撤权、未决回执或来源离线拒绝本次操作，宿主也会保存已采样的有效时间。时钟倒退时拒绝新操作。采样不能写入时该实例继续记住时间下界。若裁决和保存进度同时失败，`DECISION_FAILED` 的 `errors` 分别保留两个原因。
+- 撤权或撤回未确认时，按原请求、主体和操作重试。只要来源库保存了暂停记录，其他连接和重启的执行者也会拒绝新外发。若撤销记录与原请求的独立摘要不符，`REVOCATION_MISMATCH` 会阻止相关操作，详见[数据库说明](DATABASE.md)。测试可用 `current(nonce)` 模拟持续在线的监督者，不应从磁盘重新接受旧代次。`SimulatedPlatform` 的 `emit`、`result`、`lost`、`offline`、`accepted` 和各端口的 `checkpoint` 仅用于本机实验。模拟身份、审批与事件均不能当作真实平台凭证。

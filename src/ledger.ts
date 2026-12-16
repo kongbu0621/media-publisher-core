@@ -6,7 +6,7 @@ import { digest } from '@kongbu0621/media-platform-specs'
 import { freeze, id, integer, key, Refusal, requireThat, verifyCommand } from './contract.js'
 import type { Action, Command, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
 import type { Receipt } from './events.js'
-import { all, chainSchema, change, check, Continuity, database, directory, one, transaction } from './sqlite.js'
+import { all, chainSchema, change, check, Continuity, database, directory, one, scopedChange, transaction } from './sqlite.js'
 
 const identitySchema = 'CREATE TABLE store_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL) STRICT'
 const schema = `${identitySchema};
@@ -336,7 +336,7 @@ export class Ledger {
   recover() {
     this.term = undefined
     this.write(db => {
-      db.exec('DELETE FROM live')
+      scopedChange(db, 'DELETE FROM live')
       const active = all<{ id: string }>(db, "SELECT id FROM targets WHERE state='IN_FLIGHT'")
       for (const { id } of active) {
         const t = original(db, id).state
@@ -403,7 +403,7 @@ export function live(db: DatabaseSync, c: Claim): boolean {
     c.id, c.op, c.version, c.term, c.token)
 }
 export function forget(db: DatabaseSync, id: string) {
-  db.prepare('DELETE FROM live WHERE id=?').run(id)
+  scopedChange(db, 'DELETE FROM live WHERE id=?', id)
   check(!one(db, 'SELECT 1 FROM live WHERE id=?', id), 'STALE_CLAIM')
 }
 

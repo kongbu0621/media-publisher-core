@@ -1,12 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { freeze, key, syncResult } from './contract.js'
 import type { PlannedTarget } from './contract.js'
 import { receipt, type Receipt } from './events.js'
 import { revision, type Adapter, type Delivery } from './execution.js'
 import type { Sender } from './host.js'
-import { all, check, database, directory, isolatedChange, one, transaction } from './sqlite.js'
+import { all, check, directory, isolatedChange, one, SimulationStore } from './sqlite.js'
 export { SimulatedHost } from './host.js'
 export type { HostOptions } from './host.js'
 
@@ -31,13 +30,14 @@ function decode(row: EventRow) {
 
 /** Independent durable receiver. Every invocation is counted, even a duplicate. */
 export class SimulatedPlatform implements Adapter, Sender {
-  readonly #db: DatabaseSync
+  readonly #store: SimulationStore
+  get #db() { return this.#store.db }
   readonly #options: Simulation
   constructor(path: string, options: Simulation = {}) {
     this.#options = options
-    this.#db = database(directory(path), 'receiver.sqlite', schema, options.initialize === true)
+    this.#store = new SimulationStore(directory(path), 'receiver', schema, options.initialize === true)
   }
-  close() { this.#db.close() }
+  close() { this.#store.close() }
   describe(t: PlannedTarget) { return revision(t) }
   checkIdentity(t: PlannedTarget) { return t.stableAccountId }
   hits() {
@@ -50,7 +50,7 @@ export class SimulatedPlatform implements Adapter, Sender {
   }
   emit(raw: Receipt) {
     const e = receipt(raw)
-    transaction(this.#db, () => this.#record(e, true))
+    this.#store.write(() => this.#record(e, true))
   }
   #hit(d: Delivery, event: string | null) {
     isolatedChange(this.#db, 'INSERT INTO hits(op,id,subject,step,event,data) VALUES(?,?,?,?,?,?)',
@@ -58,7 +58,7 @@ export class SimulatedPlatform implements Adapter, Sender {
   }
   async handoff(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
     signal.throwIfAborted()
-    transaction(this.#db, () => this.#hit(d, null))
+    this.#store.write(() => this.#hit(d, null))
     await this.#options.accepted?.(d, bytes, signal)
   }
   async perform(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
@@ -76,7 +76,7 @@ export class SimulatedPlatform implements Adapter, Sender {
       ...syncResult(this.#options.result?.(d))
     })
     const lost = syncResult(this.#options.lost?.(d)) === true
-    transaction(this.#db, () => {
+    this.#store.write(() => {
       this.#hit(d, e.eventId)
       this.#record(e, !lost)
     })
@@ -90,7 +90,7 @@ export class SimulatedPlatform implements Adapter, Sender {
       'SELECT event FROM hits WHERE op=? AND id=? AND subject=? AND step=?',
       d.operationId, d.targetId, key(d), d.action.step)
     const event = row?.event
-    if (event) transaction(this.#db, () =>
+    if (event) this.#store.write(() =>
       isolatedChange(this.#db, 'UPDATE events SET pending=1 WHERE event=?', event))
   }
   pending() {
@@ -101,7 +101,7 @@ export class SimulatedPlatform implements Adapter, Sender {
     return !!row && digest(e) === digest(decode(row))
   }
   acknowledge(e: Receipt) {
-    transaction(this.#db, () => {
+    this.#store.write(() => {
       check(syncResult(this.verify(e)) === true)
       isolatedChange(this.#db, 'UPDATE events SET pending=0 WHERE event=? AND pending=1', e.eventId)
       check(one(this.#db, 'SELECT 1 FROM events WHERE event=? AND pending=0', e.eventId))

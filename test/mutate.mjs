@@ -25,7 +25,7 @@ const mutations = [
   ['events', 'if (others.length ||', 'if (false ||', 'engine', 'T24 one work'],
   ['events', 'ids.add(r.id)', 'ids.add(o.state.targetId)', 'storage', 'missing actions DIRECT'],
   ['host', '!this.#blocked.size && this.#synced', 'this.#synced', 'continuity', 'both writes fail'],
-  ['host', 'now >= saved.last', 'true', 'races', 'clocks at start'],
+  ['host', 'now >= saved.last && now >= this.#lastSample', 'true', 'races', 'clocks at start'],
   ['host', '!events.some(e => key(e) === key(t))', 'true', 'stress', 'same account'],
   ['host', 'this.#current(q.nonce) === epoch', 'true', 'races', 'PERMITTED epoch'],
   ['simulation', 'this.#hit(d, e.eventId);', 'this.#hit(d, e.eventId); this.#hit(d, e.eventId);', 'engine', 'T15 T20'],
@@ -40,7 +40,7 @@ const mutations = [
   ['ledger', 'if (!reuse?.length)', 'if (true)', 'recheck', 'inherited objects at dispatch'],
   ['engine', 'committed?.(result);', '', 'recheck', 'lost host reply'],
   ['host', 'this.#blocked.delete(digest([c.payloadDigest, k, false]));', 'void 0;', 'continuity', 'failed pause retains'],
-  ['host', "!one(this.#source, 'SELECT 1 FROM pauses')", 'true', 'storage', 'restart ack DIRECT'],
+  ['host', "!one(this.#source.db, 'SELECT 1 FROM pauses')", 'true', 'storage', 'restart ack DIRECT'],
   ['host', 'const plain = digest([c.payloadDigest, k, false])', 'const plain = identity', 'recheck', 'settles the same failed'],
   ['host', 'verifyCommand(db, row.binding, c);', '', 'continuity', 'replaced grant'],
   ['ledger', 'verifyCommand(db, row.seal, c);', '', 'continuity', 'resealed'],
@@ -67,7 +67,18 @@ const mutations = [
   ['engine', 'syncResult(result);', 'void result;', 'ordering', 'unfinished host'],
   ['host', 'syncResult(acknowledge());', 'acknowledge();', 'ordering', 'async acknowledgement.*sender'],
   ['execution', 'syncResult(adapter.checkIdentity(t))', 'adapter.checkIdentity(t)', 'ordering', 'thenable identity'],
-  ['engine', 'if (life.operationId !== null)', 'if (pending || owner)', 'ordering', 'lookup records.*throw']
+  ['engine', 'if (life.operationId !== null)', 'if (pending || owner)', 'ordering', 'lookup records.*throw'],
+  ['host', 'now >= saved.last', 'true', 'boundaries', 'sampled during refusal'],
+  ['host', 'now >= this.#lastSample', 'true', 'boundaries', 'failed clock write'],
+  ['host', "new AggregateError([...failures, error], 'DECISION_FAILED')", 'error', 'boundaries', 'both causes'],
+  ['sqlite', 'changes(db) === before + direct', "reason === 'WRITE_NOT_CONFIRMED' || changes(db) === before + direct",
+    'boundaries', 'remove sibling protection'],
+  ['sqlite', 'changes(db) === before + direct', "reason === 'ACK_SCOPE' || changes(db) === before + direct",
+    'boundaries', 'last continuity write|one role cannot erase'],
+  ['sqlite', 'stamp === tip.previous', 'this.#slot !== 1 || stamp === tip.previous', 'boundaries', 'stale single'],
+  ['sqlite', "if (fresh && initialize)", "if (false)", 'boundaries', 'cannot recreate missing receiver'],
+  ...['receiver', 'source', 'host'].map(role => ['sqlite', 'if (changes(db) !== before)',
+    "if (this.#slot !== '" + role + "' && changes(db) !== before)", 'boundaries', 'failed progress update retains'])
 ]
 const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
 try {

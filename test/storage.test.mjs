@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { Publisher } from '../dist/engine.js'
 import { input } from '../examples/local.mjs'
-import { event, follow, grant, rig } from './support.mjs'
+import { deferredFailure, event, follow, grant, rig } from './support.mjs'
 
 // Pin the actual writer's maximum page count. No production fault switches.
 function full(t, r, table, name = 'execution', when = '', operation = 'INSERT') {
@@ -110,8 +110,7 @@ test('T47 T49 T50 cold, busy and deferred commit failure invalidate the term', a
   } finally { lock.close() }
   await assert.rejects(p.run(a.targetId, 0), /RECOVERY_REQUIRED/)
   p.recover()
-  db(`CREATE TABLE injection(id TEXT REFERENCES targets(id) DEFERRABLE INITIALLY DEFERRED);
-  CREATE TRIGGER defer AFTER INSERT ON permits BEGIN INSERT INTO injection VALUES('absent'); END;`)
+  deferredFailure(t, dir, 'permits')
   await assert.rejects(p.run(a.targetId, 0), /FOREIGN KEY/)
   assert.equal(db('SELECT * FROM permits').length, 0)
   assert.equal(adapter.hits().length, 0)

@@ -17,6 +17,23 @@ export function sql(path, query, name = 'execution', ...values) {
   try { return values.length || !query.includes(';') ? db.prepare(query).all(...values) : db.exec(query) }
   finally { db.close() }
 }
+// Inject at the actual SQLite commit boundary. A trigger on the business
+// statement would now fail the independent row-count check before COMMIT.
+export function deferredFailure(t, dir, table) {
+  const path = join(dir, 'execution.sqlite')
+  sql(dir, 'CREATE TABLE injection(id TEXT REFERENCES targets(id) DEFERRABLE INITIALLY DEFERRED)')
+  const exec = DatabaseSync.prototype.exec
+  let injected = false
+  DatabaseSync.prototype.exec = function (statement) {
+    if (!injected && statement === 'COMMIT' && this.location() === path &&
+      this.prepare('SELECT 1 FROM ' + table).get()) {
+      injected = true
+      exec.call(this, "INSERT INTO injection VALUES('absent')")
+    }
+    return exec.call(this, statement)
+  }
+  t.after(() => { DatabaseSync.prototype.exec = exec })
+}
 export function grant(host, data = input(), request = 'demo') {
   const plan = createPlan(data)
   const approval = approvalFor(request, 'ok-' + request, plan, 100, 1000, 'user', 'reference')

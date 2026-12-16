@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Publisher } from '../dist/engine.js'
 import { SimulatedHost } from '../dist/simulation.js'
-import { event, follow, grant, rig } from './support.mjs'
+import { deferredFailure, event, follow, grant, rig } from './support.mjs'
 
 const receipt = (a, status, revision) => event(a, { status, revision, workId: null, visibility: null })
 
@@ -210,7 +210,7 @@ for (const action of ['cancel', 'withdraw']) {
 
 test('T09 T13 an uncommitted stop cannot interrupt another active operation', async t => {
   const entered = Promise.withResolvers(), release = Promise.withResolvers()
-  const { p, register, adapter, db } = rig(t, { platform: { async accepted(d, bytes, signal) {
+  const { p, register, adapter, dir } = rig(t, { platform: { async accepted(d, bytes, signal) {
     entered.resolve(signal)
     await release.promise
   } } })
@@ -218,8 +218,7 @@ test('T09 T13 an uncommitted stop cannot interrupt another active operation', as
   const task = p.run(a.targetId, 0)
   const signal = await entered.promise
   try {
-    db('CREATE TABLE injection(id TEXT REFERENCES targets(id) DEFERRABLE INITIALLY DEFERRED);' +
-      "CREATE TRIGGER skip AFTER INSERT ON decisions BEGIN INSERT INTO injection VALUES('missing'); END;")
+    deferredFailure(t, dir, 'decisions')
     assert.throws(() => p.cancel(a.targetId, 1), /FOREIGN KEY/)
     assert.equal(p.target(a.targetId).stopped, false)
     assert.equal(signal.aborted, false)

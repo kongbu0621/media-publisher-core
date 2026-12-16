@@ -14,7 +14,7 @@ import { checkAdapter, checkEvidence, delivery, Lifetime, objectsValid } from '.
 import type { Adapter, Media } from './execution.js'
 import { observe, receipt } from './events.js'
 import type { Checkpoint, Host, Withdrawal } from './host.js'
-import { change, check, one, transaction } from './sqlite.js'
+import { change, check, one, scopedChange, transaction } from './sqlite.js'
 
 export { createPlan, createPlan as plan, approvalFor, Refusal } from './contract.js'
 export { revision } from './execution.js'
@@ -241,7 +241,7 @@ export class Publisher {
       const t = original(db, targetId).state
       requireThat(t.state === 'HANDOFF' || t.state === 'UNKNOWN', 'NOT_REPORTABLE')
       const values = [targetId, data.source, data.work, data.time]
-      db.prepare('INSERT OR IGNORE INTO reports VALUES(?,?,?,?)').run(...values)
+      scopedChange(db, 'INSERT OR IGNORE INTO reports VALUES(?,?,?,?)', ...values)
       check(one(db, 'SELECT 1 FROM reports WHERE id=? AND source=? AND work=? AND time=?', ...values))
     })
   }

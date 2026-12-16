@@ -18,6 +18,21 @@ if (mode === 'witness') {
     return prepare.call(this, sql)
   }
 }
+if (mode.startsWith('progress-')) {
+  const role = mode.slice('progress-'.length)
+  const prepare = DatabaseSync.prototype.prepare
+  DatabaseSync.prototype.prepare = function (sql) {
+    const stmt = prepare.call(this, sql)
+    if (armed && sql.startsWith('UPDATE witness')) {
+      const run = stmt.run.bind(stmt)
+      stmt.run = (...params) => {
+        if (params[1] === role) kill()
+        return run(...params)
+      }
+    }
+    return stmt
+  }
+}
 const reached = Promise.withResolvers(), success = Promise.withResolvers()
 const adapter = new SimulatedPlatform(directory, {
   initialize,
