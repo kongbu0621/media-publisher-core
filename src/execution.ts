@@ -5,19 +5,40 @@ import { content, currentMedia, freeze, Refusal, requireThat, settlement as nati
 import type { Action, Command, FileRef, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
 import type { Claim, Original } from './ledger.js'
 
-// Nested ports see the same borrower's signal, including when an async
-// adapter would hide the identity of a promise returned by its callback.
-const owners = new WeakMap<AbortSignal, Promise<void>>()
+// Each borrowed signal identifies one controller. A wait is visible only
+// when a port directly returns a known controller's original close promise.
+// Nested simulation callbacks use this same signal before any async wrapping.
+type CloseWaits = Set<{ target: CloseWaits }>
+const controllers = new WeakMap<object, CloseWaits>()
+const owners = new WeakMap<AbortSignal, CloseWaits>()
+
+function circular(owner: CloseWaits, target: CloseWaits): boolean {
+  const pending = new Set([target])
+  for (const node of pending) {
+    if (node === owner) return true
+    for (const edge of node) pending.add(edge.target)
+  }
+  return false
+}
 
 export function settlement<T>(value: T, signal: AbortSignal) {
-  const closing = owners.get(signal)
-  if (closing && value === closing) {
-    // This borrower cannot wait for shutdown, even if the port was its
-    // only observer. Other callers still receive the original rejection.
-    void Promise.prototype.then.call(closing, undefined, () => undefined)
+  const target = value && typeof value === 'object' ? controllers.get(value) : undefined
+  const owner = target && owners.get(signal)
+  if (!owner || !target) return nativeSettlement(value)
+  if (circular(owner, target)) {
+    // The refused borrower may have been the only observer. Other callers
+    // must still receive the original promise and any failure.
+    void Promise.prototype.then.call(value, undefined, () => undefined)
     throw new Refusal('REENTRANT_CLOSE')
   }
-  return nativeSettlement(value)
+  // Two siblings may both wait on one controller. Reserve a distinct
+  // edge before allocating a promise (allocation may itself re-enter).
+  const edge = { target }
+  owner.add(edge)
+  return (async (): Promise<Awaited<T>> => {
+    try { return await nativeSettlement(value) }
+    finally { owner.delete(edge) }
+  })()
 }
 
 export interface Reader {
@@ -95,7 +116,12 @@ export class Lifetime {
   startedStopped = false
   constructor(controllerClose: Promise<void>) {
     this.scope.defer('interrupt', () => this.interrupt.abort(), 0)
-    owners.set(this.signal, controllerClose)
+    let owner = controllers.get(controllerClose)
+    if (!owner) {
+      owner = new Set()
+      controllers.set(controllerClose, owner)
+    }
+    owners.set(this.signal, owner)
   }
   get signal() { return this.interrupt.signal }
   // Indirect waits hidden inside external promises remain the port's responsibility.

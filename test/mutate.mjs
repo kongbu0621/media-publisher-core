@@ -6,6 +6,18 @@ import assert from 'node:assert/strict'
 
 // Independent compiled copies. Only a failing assertion kills a mutation.
 const mutations = [
+  ['engine', "check(c.payloadDigest === raw.payloadDigest, 'COMMAND_MISMATCH');", 'void 0;', 'grant-batch', 'mismatched withdrawal digest'],
+  ['engine', 'for (const w of withdrawals)', 'for (const w of this.#host.withdrawals())', 'grant-batch', 'withdrawal snapshot survives host buffer remove'],
+  ['simulation', 'hits.length === 1', 'true', 'receiver-lookup', 'duplicate receiver invocations'],
+  ['simulation', 'e.operationId === d.operationId', 'true', 'receiver-lookup', 'invalid receiver operationId'],
+  ['simulation', 'e.object.contentDigest === d.contentDigest', 'true', 'receiver-lookup', 'a staged receipt'],
+  ['simulation', 'hit.event === null', 'true', 'receiver-lookup', 'manual lookup'],
+  ['state', 'next.confirmation = e;', 'void 0;', 'object-order', 'stale denial of corroborated upload preserves publication'],
+  ['state', 'older(next.confirmation, e)', 'true', 'object-order', 'keep the highest comparable object revision'],
+  ['state', 'older(e, confirmation)', 'true', 'object-order', 'comparable proof cannot erase'],
+  ['execution', 'if (circular(owner, target))', 'if (owner === target)', 'controller-wait', 'direct controller ring of 3'],
+  ['execution', 'owner.add(edge);', 'void 0;', 'controller-wait', 'sibling borrowers wait'],
+  ['preview', 'digest([primary, stream.rotation', 'digest([stream.rotation', 'media-contract', 'renumbering the only image'],
   ['simulation', 'await settlement(this.#options.accepted?.(d, bytes, signal), signal);\n        if (lost)',
     'void this.#options.accepted?.(d, bytes, signal);\n        if (lost)', 'port-lifetime', 'accepted callback still waits'],
   ['engine', 'this.#active.set(targetId, life);', 'Promise.resolve(); this.#active.set(targetId, life);', 'port-lifetime', 'stop at borrower admission'],

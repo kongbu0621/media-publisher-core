@@ -26,17 +26,20 @@ CREATE TABLE events(event TEXT PRIMARY KEY, data TEXT NOT NULL, seal TEXT NOT NU
  pending INTEGER NOT NULL CHECK(pending IN (0,1))) STRICT`
 // Keep both orderings proportional to pending receipts, even when most
 // events are already acknowledged. Existing v2 stores gain indexes only.
-const pendingIndexes = [
+const receiverIndexes = [
   'receiver_pending ON events(pending,event) WHERE pending=1',
-  'receiver_pending_rows ON events(pending) WHERE pending=1'
+  'receiver_pending_rows ON events(pending) WHERE pending=1',
+  // Deliberately non-unique. Count duplicate invocations but never choose
+  // a winner from multiple hits when the original result is queried.
+  'receiver_operation ON hits(op)'
 ]
 function missingIndex(db: DatabaseSync) {
   // SQLite drops IF NOT EXISTS from the stored CREATE statement. Match
   // the complete generated definition, including the partial predicate.
   const installed = new Set(all<{ sql: string }>(db, `SELECT sql FROM sqlite_schema
-    WHERE type='index' AND tbl_name='events' AND name IN ('receiver_pending','receiver_pending_rows')`)
+    WHERE type='index' AND tbl_name IN ('events','hits') AND sql IS NOT NULL`)
     .map(row => row.sql))
-  return pendingIndexes.find(definition => !installed.has('CREATE INDEX ' + definition))
+  return receiverIndexes.find(definition => !installed.has('CREATE INDEX ' + definition))
 }
 type EventRow = { event: string; data: string; seal: string; pending: number }
 function decode(row: EventRow) {
@@ -55,7 +58,7 @@ export class SimulatedPlatform implements Adapter, Sender {
     this.#store = new SimulationStore(directory(path), 'receiver', schema, options.initialize === true)
     try {
       if (missingIndex(this.#db)) transaction(this.#db, () => {
-        for (const definition of pendingIndexes) this.#db.exec('CREATE INDEX IF NOT EXISTS ' + definition)
+        for (const definition of receiverIndexes) this.#db.exec('CREATE INDEX IF NOT EXISTS ' + definition)
         const missing = missingIndex(this.#db)
         check(!missing, 'INVALID_RECEIVER_INDEX ' + missing)
       })
@@ -123,12 +126,28 @@ export class SimulatedPlatform implements Adapter, Sender {
     signal.throwIfAborted()
     check(!syncResult(this.#options.offline?.()), 'OFFLINE')
     signal.throwIfAborted()
-    const row = one<{ event: string | null }>(this.#db,
-      'SELECT event FROM hits WHERE op=? AND id=? AND subject=? AND step=?',
-      d.operationId, d.targetId, key(d), d.action.step)
-    const event = row?.event
-    if (event) this.#store.write(() =>
-      isolatedChange(this.#db, 'UPDATE events SET pending=1 WHERE event=?', event), 'pending')
+    // A receipt may be independently valid yet belong to another subject.
+    // Follow the original hit and check the full correlation before making
+    // anything pending, under the same writer as the queue seal.
+    this.#store.write(() => {
+      const hits = all<{ id: string; subject: string; step: string; event: string | null }>(this.#db,
+        'SELECT id,subject,step,event FROM hits WHERE op=? LIMIT 2', d.operationId)
+      const [hit] = hits
+      if (!hit) return
+      check(hits.length === 1 && hit.id === d.targetId && hit.subject === key(d) &&
+        hit.step === d.action.step, 'LOOKUP_MISMATCH')
+      if (d.action.step === 'HANDOFF') {
+        check(hit.event === null, 'LOOKUP_MISMATCH')
+        return
+      }
+      const row = one<EventRow>(this.#db, 'SELECT * FROM events WHERE event=?', hit.event)
+      check(row, 'LOOKUP_MISMATCH')
+      const e = decode(row)
+      check(e.operationId === d.operationId && e.targetId === d.targetId && key(e) === key(d) &&
+        digest(e.action) === digest(d.action) && (!e.object || e.object.contentDigest === d.contentDigest),
+        'LOOKUP_MISMATCH')
+      isolatedChange(this.#db, 'UPDATE events SET pending=1 WHERE event=?', e.eventId)
+    }, 'pending')
   }
   progress() { return this.#store.progress() }
   pending() {

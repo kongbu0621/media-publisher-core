@@ -92,7 +92,20 @@ export class Publisher {
     check(!this.#syncing && !this.#deciding, 'REENTRANT_SYNC')
     this.#syncing = true
     try {
-      for (const w of syncResult(this.#host.withdrawals())) this.#stopWithdrawal(w)
+      // A host may recycle its pending array and entries on the first ack.
+      // Own this batch first, rebuilding shared commands once per object.
+      const commands = new Map<Command, Command>()
+      const withdrawals = Array.from(syncResult(this.#host.withdrawals()), ({ command: raw, subject }) => {
+        let c = commands.get(raw)
+        if (!c) {
+          c = recordedCommand(raw.requestId, raw.plan, raw.approval)
+          check(c.payloadDigest === raw.payloadDigest, 'COMMAND_MISMATCH')
+          commands.set(raw, c)
+        }
+        const chosen = Object.freeze({ platform: subject.platform, stableAccountId: subject.stableAccountId })
+        return Object.freeze({ command: c, subject: chosen })
+      })
+      for (const w of withdrawals) this.#stopWithdrawal(w)
       syncResult(this.#host.synchronize())
       // No host callback during ledger writes. The commit includes every
       // dispute and proof. Only matched, durably verified events can leave.
@@ -201,8 +214,7 @@ export class Publisher {
     this.#stopWithdrawal({ command: c, subject: chosen })
   }
   #stopWithdrawal(w: Withdrawal) {
-    const { requestId, plan, approval } = w.command
-    const c = recordedCommand(requestId, plan, approval)
+    const c = w.command
     const index = c.plan.targets.findIndex(t => key(t) === key(w.subject))
     requireThat(index >= 0, 'WRONG_SUBJECT')
     this.#commitStop('withdraw', db => {

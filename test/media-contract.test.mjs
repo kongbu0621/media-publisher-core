@@ -79,3 +79,20 @@ test('T04 two current reports cannot disagree about a shared cover orientation i
     assert.throws(() => createPlan(data), /CONFLICTING_COVER/)
   }
 })
+
+test('T02 T04 renumbering the only image stream cannot separate conflicting shared covers', () => {
+  for (const rotation of [0, 180]) {
+    const data = input()
+    const [a, b] = data.targets
+    b.cover = structuredClone(a.cover)
+    const { report } = b.cover
+    b.cover.primary = report.streamInventory[0].index = report.checkedStreams[0].index = 1
+    report.streamInventory[0].rotation = rotation
+    // A lone image need not be numbered zero. Its comparable reports must agree.
+    assert.equal(createPlan({ ...data, targets: [b] }).state, 'READY')
+    for (const pair of [[a,b],[b,a]]) {
+      assert.throws(() => assertSharedCovers(pair.map(t => t.cover)), /CONFLICTING_COVER/)
+      assert.throws(() => createPlan({ ...data, targets: pair }), /CONFLICTING_COVER/)
+    }
+  }
+})

@@ -186,16 +186,29 @@ export function simulatedTargets(): Pick<Target, 'profile' | 'capabilities'>[] {
 
 // A local preview may contain historical projections. Only compare
 // directions from independently validated, current selections.
-function checkDirections(covers: readonly Asset[]) {
+// A verified cover has exactly one stream. Its index is an observation,
+// not a way to distinguish two reports from the same inspection context.
+export function coverContext({ sha256, report }: Asset) {
+  return JSON.stringify([sha256, report.configDigest, report.toolchainDigest])
+}
+
+export function coverConflicts(covers: readonly Asset[]) {
+  const conflicts = new Set<string>()
   const directions = new Map<string, string>()
-  for (const { sha256, primary, report } of covers) {
-    const context = digest([sha256, primary, report.configDigest, report.toolchainDigest])
+  for (const cover of covers) {
+    const { primary, report } = cover
+    const context = coverContext(cover)
     const stream = report.streamInventory.find(row => row.index === primary)
     if (!stream) throw TypeError('INVALID_COVER')
-    const value = digest([stream.rotation ?? null, stream.displayWidth, stream.displayHeight])
-    if (directions.has(context) && directions.get(context) !== value) throw TypeError('CONFLICTING_COVER')
+    const value = digest([primary, stream.rotation ?? null, stream.displayWidth, stream.displayHeight])
+    if (directions.has(context) && directions.get(context) !== value) conflicts.add(context)
     directions.set(context, value)
   }
+  return conflicts
+}
+
+function checkDirections(covers: readonly Asset[]) {
+  if (coverConflicts(covers).size) throw TypeError('CONFLICTING_COVER')
 }
 
 /** Compare independently verified selections before the whole plan is

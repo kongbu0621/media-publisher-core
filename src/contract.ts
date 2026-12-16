@@ -2,7 +2,7 @@ import { isPromise } from 'node:util/types'
 import { digest } from '@kongbu0621/media-platform-specs'
 import type { Asset, Decision } from '@kongbu0621/media-platform-specs'
 import { isEvidenceEnvelope, validateEvidence, evidenceContract } from '@kongbu0621/media-quality-core/evidence'
-import { forDelivery, plan as preview, type Target } from './preview.js'
+import { coverConflicts, coverContext, forDelivery, plan as preview, type Target } from './preview.js'
 import { only } from './preview-data.js'
 
 export interface TargetKey { platform: string; stableAccountId: string }
@@ -156,13 +156,28 @@ function file(asset: Asset, slot: number): FileRef {
     byteLength: asset.byteLength, mediaType: r.format ?? 'unknown', reportDigest: digest(r)
   }
 }
+function valid(asset: Asset, role: FileRef['role']) {
+  const { report, primary, sha256, byteLength } = asset
+  return validateEvidence(report, { role, primary, expected: { sha256, byteLength } }).state === 'ALLOW'
+}
+
+// Historical plans can contain independently valid reports that disagree.
+// Only their affected targets lose write eligibility. This index lives no
+// longer than an immutable plan and contains no runtime authorizations.
+const disputes = new WeakMap<Plan, Set<string>>()
 export function currentMedia(c: Command, target: PlannedTarget): boolean {
-  function valid(asset: Asset, role: FileRef['role']) {
-    const { report, primary, sha256, byteLength } = asset
-    return validateEvidence(report, { role, primary, expected: { sha256, byteLength } }).state === 'ALLOW'
+  const { plan } = c
+  if (evidenceContract !== 'MediaEvidence/v1' || !valid(plan.video, 'VIDEO')) return false
+  const { cover } = target.input
+  if (!cover) return true
+  if (!valid(cover, 'COVER')) return false
+  let conflicts = disputes.get(plan)
+  if (!conflicts) {
+    conflicts = coverConflicts(plan.targets.flatMap(({ input }) =>
+      input.cover && valid(input.cover, 'COVER') ? [input.cover] : []))
+    if (Object.isFrozen(plan)) disputes.set(plan, conflicts)
   }
-  return evidenceContract === 'MediaEvidence/v1' && valid(c.plan.video, 'VIDEO') &&
-    (!target.input.cover || valid(target.input.cover, 'COVER'))
+  return !conflicts.has(coverContext(cover))
 }
 
 function scalar(step: Step): Action { return { step, slot: 0, partId: 0, offset: 0, length: 0 } }

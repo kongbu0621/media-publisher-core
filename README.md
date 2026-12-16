@@ -1,6 +1,6 @@
 # media-publisher-core
 
-**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.4**
+**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.5**
 
 把审阅过的计划拆成独立目标，在本机 SQLite 保存每次提交、撤销、平台回执和恢复依据。重启后能区分已发布、仍在审核、已停止后续步骤和结果未知。内置适配器只模拟本机接收，不连接真实平台。
 
@@ -28,8 +28,8 @@
 
 使用 Node.js 24 和 npm。将下列三个同级依赖按顺序放在本仓的相邻同名目录，在各自目录先运行 `npm ci` 和 `npm run build`。精确版本与验证基线如下。
 
-- [media-quality-core 0.1.0-alpha.3](https://github.com/kongbu0621/media-quality-core/tree/6b66a50e6101a33853175de4eff20f7930afd60b) 提供公开的媒体证据验证接口。
-- [media-platform-specs 0.1.0-alpha.3](https://github.com/kongbu0621/media-platform-specs/tree/1f7afdac249f844368b7dcd0fd3a24c6e9f46839) 提供规范摘要和平台判定。
+- [media-quality-core 0.1.0-alpha.4](https://github.com/kongbu0621/media-quality-core/tree/744c7b92cb047f959e46c1d55103246b8864c12b) 提供公开的媒体证据验证接口。
+- [media-platform-specs 0.1.0-alpha.4](https://github.com/kongbu0621/media-platform-specs/tree/25e8de2cf221addd629899d3f76e12b70a8d5daa) 提供规范摘要和平台判定。
 - [async-resource-scope 0.1.0](https://github.com/kongbu0621/async-resource-scope/tree/a06e45c1c072e12dc1f167d5967d57e3e6beb360) 管理每次运行的中断、借用与清理。
 
 在本仓运行以下命令。
@@ -49,7 +49,7 @@ npm pack
 独立使用时在四个已构建仓库分别运行 `npm pack`，将产出的四个包放在消费项目目录，执行以下命令。三个运行时 peer 均用准确版本，示例无需账号。
 
 ```sh
-npm install ./kongbu0621-media-quality-core-0.1.0-alpha.3.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.3.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.4.tgz
+npm install ./kongbu0621-media-quality-core-0.1.0-alpha.4.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.4.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.5.tgz
 node node_modules/@kongbu0621/media-publisher-core/examples/local.mjs
 ```
 
@@ -104,3 +104,9 @@ export function checkSelections(verifiedCovers) {
 ```
 
 旧批准不会替代当前证据检查。若撤回时发生存储故障，应保留命令原件，按[数据库说明](docs/DATABASE.md)重试相同操作并恢复。执行端口的同步约束和借用期见 [API](docs/API.md)。同一请求中 32 个目标一起收到回执时，完整命令读取从 64 次降至 2 次，仍逐目标核对历史和证明。
+
+## alpha.5 换版复查
+
+单图封面在同一文件与相同检测上下文中应有一致的唯一流号及方向。旧计划有冲突时，相关目标须重新核对，其他目标保留自己的资格。旧库读回和接收端索引升级见[数据库说明](docs/DATABASE.md)。
+
+宿主可以在确认后回收该条撤回记录。引擎先取得整批的独立副本，逐条持久停止后确认。查询模拟接收端时，未找到原操作只会保持未决。出现多条或回执错配时保留原件并报告错误，不能改成重发。示例见[查询核对](test/receiver-lookup.test.mjs)和[宿主交接](test/grant-batch.test.mjs)。

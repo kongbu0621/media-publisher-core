@@ -69,12 +69,15 @@ export interface Evidence {
   work?: string
   mixed?: boolean
   remote?: boolean
+  confirmation?: Receipt
   unknown?: Receipt
   negative?: Receipt
 }
 export function include(facts: Evidence, e: Receipt): Evidence {
   const next = { ...facts }
   if (e.workId || e.object) next.remote = true
+  if (e.object && e.revision !== null && (!next.confirmation || older(next.confirmation, e)))
+    next.confirmation = e
   if (e.workId) {
     if (next.work && next.work !== e.workId) next.mixed = true
     next.work = e.workId
@@ -98,6 +101,11 @@ function older(e: Receipt, old: Receipt) {
 // outstanding unknown and cannot erase a known remote work or object.
 function negativeOrder(e: Receipt, old: Receipt | null, history: Evidence): Order {
   if (old && older(e, old)) return 'old'
+  // Later steps freeze the earlier operation's projection. A subsequent
+  // confirmation of that same object can still date a stale denial.
+  const confirmation = history.confirmation
+  if (old?.object && confirmation && older(e, confirmation) &&
+    digest(old.object) === digest(confirmation.object)) return 'old'
   if (history.remote) return 'dispute'
   if (old?.status === 'UNKNOWN') {
     return !history.unknown || older(history.unknown, e) ? 'advance' : 'dispute'

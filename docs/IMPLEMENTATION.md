@@ -196,3 +196,11 @@ node docs/verification/faults.mjs
 ```sh
 node --test test/{final-port,revocation-read,port-lifetime,receiver-index,receipt-batch,media-contract}.test.mjs
 ```
+
+### alpha.5 升级和边界
+
+在前两代对照之外，另以 [alpha.4](https://github.com/kongbu0621/media-publisher-core/commit/e20ffcaa75d2942ea7f89182cb8889dcb758505d) 的已构建目录运行 `node test/upgrade.mjs /absolute/path/to/built/alpha.4`。测试让两个目标的同一张图有不同的唯一流号，第三目标选另一张图。升级后检查两个冲突目标均能读回和撤回、无法继续写入，第三目标仍可完成。以下命令独立复核新增故障。
+
+```sh
+node --test test/{grant-batch,controller-wait,object-order,receiver-lookup,media-contract}.test.mjs
+```

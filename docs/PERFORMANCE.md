@@ -223,3 +223,15 @@ do
 done
 node --test --test-name-pattern='independent readback|one historical work' test/receipt-batch.test.mjs
 ```
+
+## 按原操作号核对
+
+在单独的模拟接收库写入每行约 1 KiB 的接收记录，固定查询最后一条。使用前后两版实际索引和查询语句，预热后每组连续查 32 次，取 5 组中位数。时间为一组的毫秒数。
+
+| 已接收行数 | alpha.4 全表扫描 | alpha.5 操作号索引 |
+|---:|---:|---:|
+| 256 | 0.41 | 0.07 |
+| 2,048 | 15.20 | 0.07 |
+| 16,384 | 206.79 | 0.28 |
+
+这里只测 SQLite 查找，未计入完整性检查、写事务、同步或网络。稳定断言使用[索引迁移与执行计划测试](../test/receiver-lookup.test.mjs)，不以运行时间作为通过条件。
