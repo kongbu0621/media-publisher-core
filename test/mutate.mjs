@@ -29,7 +29,17 @@ const mutations = [
   ['host', '!events.some(e => key(e) === key(t))', 'true', 'stress', 'same account'],
   ['host', 'this.#current(q.nonce) === epoch', 'true', 'races', 'PERMITTED epoch'],
   ['simulation', 'this.#hit(d, e.eventId);', 'this.#hit(d, e.eventId); this.#hit(d, e.eventId);', 'engine', 'T15 T20'],
-  ['simulation', 'd.operationId, d.targetId, key(d), d.action.step, event', 'randomUUID(), d.targetId, key(d), d.action.step, event', 'crash', 'SIGKILL at received']
+  ['simulation', 'd.operationId, d.targetId, key(d), d.action.step, event', 'randomUUID(), d.targetId, key(d), d.action.step, event', 'crash', 'SIGKILL at received'],
+  ['events', 'e.revision < old.revision', "old.status !== 'UNKNOWN' && e.revision < old.revision", 'recheck', 'older negative'],
+  ['events', 'history.some(item => item.workId || item.object)', 'false', 'recheck', 'intervening unknown'],
+  ['events', "history.every(item => item.status !== 'UNKNOWN' || older(item, e))", 'true', 'recheck', 'provably newer'],
+  ['events', "if (!old || old.status === 'UNKNOWN')", "if (!old)", 'recheck', 'inconclusive poll'],
+  ['ledger', 'one(this.db, identity)?.id === storedId', 'true', 'recheck', 'mismatched ledger'],
+  ['ledger', '&& live(db, holder)', '', 'recheck', 'actual holder token'],
+  ['ledger', 'verifyObservation(db, op.latest);', '', 'recheck', 'wrong latest observation|inherited objects at claim'],
+  ['ledger', 'if (!reuse?.length)', 'if (true)', 'recheck', 'inherited objects at dispatch'],
+  ['engine', 'committed?.(result);', '', 'recheck', 'lost host reply'],
+  ['host', 'this.#blocked.delete(digest([c.payloadDigest, k, false]));', 'void 0;', 'recheck', 'settles the same failed']
 ]
 const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
 try {

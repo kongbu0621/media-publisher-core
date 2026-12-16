@@ -144,7 +144,10 @@ export class SimulatedHost implements Host {
       const row = one<{ pending: number }>(this.#db, 'SELECT pending FROM revoked WHERE request=? AND subject=?', c.requestId, k)
       check(row && (!withdraw || row.pending === 1), 'REVOCATION_NOT_SAVED')
     })
+    // Withdrawal persists both revocation and the pending stop. A plain
+    // revocation cannot clear an outstanding request to stop the engine.
     this.#blocked.delete(identity)
+    if (withdraw) this.#blocked.delete(digest([c.payloadDigest, k, false]))
   }
   revoke(requestId: string, subject: TargetKey) {
     this.#revoke(grant(this.#db, requestId).c, subject, false)
@@ -167,6 +170,10 @@ export class SimulatedHost implements Host {
     })
   }
 
+  #requireReady() {
+    requireThat(!this.#blocked.size && this.#synced, 'HOST_PAUSED')
+  }
+
   decide(q: Challenge, apply: (reply: Reply) => void) {
     // An expired decision still advances the high-water mark. A refusal
     // must not roll back the host clock and resurrect the same approval.
@@ -174,23 +181,27 @@ export class SimulatedHost implements Host {
     transaction(this.#db, () => {
       const { c, epoch } = grant(this.#db, q.command.requestId)
       requireThat(c.payloadDigest === q.command.payloadDigest && this.#current(q.nonce) === epoch, 'HOST_CHANGED')
-      requireThat(!this.#blocked.size && this.#synced, 'HOST_PAUSED')
+      this.#requireReady()
+      const now = this.#options.clock ? this.#options.clock() : Date.now()
+      integer(now)
       const events = [...this.#sender.pending(), ...pending(this.#source), ...this.inbox()]
       for (const event of events) check(this.#sender.verify(event) === true, 'UNVERIFIED_SOURCE')
       for (const t of q.subjects) {
         requireThat(!one(this.#db, 'SELECT 1 FROM revoked WHERE request=? AND subject=?', c.requestId, key(t)), 'REVOKED')
         requireThat(!events.some(e => key(e) === key(t)), 'EVIDENCE_PENDING')
       }
-      const now = this.#options.clock ? this.#options.clock() : Date.now()
-      integer(now)
       const saved = one<{ last: number }>(this.#db, 'SELECT last FROM clock')
       requireThat(saved && now >= saved.last, 'CLOCK_ROLLBACK')
       change(this.#db, 'UPDATE clock SET last=?', now)
       check(one(this.#db, 'SELECT 1 FROM clock WHERE last=?', now))
+      // Reentrant revocations which could not be saved must also stop the
+      // decision already in progress. Never clear this pause via inbox sync.
+      this.#requireReady()
       try { apply({ nonce: q.nonce, allowed: true, now }) }
       catch (error) { failures.push(error) }
     })
     if (failures.length) throw failures[0]
+    this.#requireReady()
   }
 
   synchronize() {

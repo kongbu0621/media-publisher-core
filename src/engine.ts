@@ -6,11 +6,11 @@ import type { CleanupReport } from '@kongbu0621/async-resource-scope'
 import { command, copy, exact, freeze, id, integer, key, requireThat } from './contract.js'
 import type { Approval, Command, Plan, PlannedTarget, TargetKey } from './contract.js'
 import {
-  batch, claim, expect, forget, issued, Ledger, live, original, owns, permit,
+  batch, canAttest, claim, expect, forget, issued, Ledger, original, owns, permit,
   register, save, settle, stop, stored, verifyClaim, view
 } from './ledger.js'
 import type { Claim, ManualReport, Original, TargetView } from './ledger.js'
-import { checkAdapter, delivery, Lifetime, objectsValid } from './execution.js'
+import { checkAdapter, checkEvidence, delivery, Lifetime, objectsValid } from './execution.js'
 import type { Adapter, Media } from './execution.js'
 import { observe, receipt } from './events.js'
 import type { Checkpoint, Host, Withdrawal } from './host.js'
@@ -113,7 +113,7 @@ export class Publisher {
   // Release both local transactions before calling the adapter. No await
   // between the final synchronous decision and the delivery.
   #decide<T>(term: string, point: Checkpoint, c: Command, selected: readonly PlannedTarget[],
-    work: (db: DatabaseSync, now: number) => T, start?: (result: T) => void): T {
+    work: (db: DatabaseSync, now: number) => T, committed?: (result: T) => void): T {
     this.#open()
     this.#store.ready(term)
     const nonce = randomUUID()
@@ -122,6 +122,9 @@ export class Publisher {
     let result: T
     this.#deciding = true
     try {
+      // Finish local attestations before asking the host. They can reveal
+      // changed identity or trigger revocation, even on the last check.
+      for (const target of selected) checkAdapter(this.#adapter, target)
       const returned: unknown = this.#host.decide(freeze({ nonce, point, command: c, subjects }), reply => {
         requireThat(open && !called, 'INVALID_REPLY')
         called = true
@@ -129,9 +132,12 @@ export class Publisher {
         const now = reply.now
         integer(now)
         requireThat(now >= c.approval.startsAt && now < c.approval.expiresAt, 'EXPIRED_APPROVAL')
-        for (const target of selected) checkAdapter(this.#adapter, target, now, point === 'LOOKUP')
+        for (const target of selected) checkEvidence(target, now, point === 'LOOKUP')
         this.#store.ready(term)
         result = this.#store.write(db => work(db, now))
+        // A host reply can fail after our own transaction has committed.
+        // Keep the live owner for settlement even on that exit path.
+        committed?.(result)
         complete = true
       })
       if (returned instanceof Promise) {
@@ -141,7 +147,6 @@ export class Publisher {
       requireThat(returned === undefined && complete, 'NO_REPLY')
       this.#store.ready(term)
     } finally { open = false; this.#deciding = false }
-    start?.(result!)
     return result!
   }
 
@@ -154,11 +159,15 @@ export class Publisher {
     else this.#decide(this.#store.ready(), 'REGISTER', c, c.plan.targets, db => register(db, c, false))
     return this.get(requestId)!
   }
+  #holder(id: string) {
+    const claim = this.#active.get(id)?.claim
+    return claim && claim.term === this.#store.term ? claim : undefined
+  }
   cancel(targetId: string, expected: number) {
     this.#open()
     this.#load(targetId, 'STOP')
     const stopped = this.#store.write(db => {
-      stop(db, original(db, targetId).state, expected, this.#store.term)
+      stop(db, original(db, targetId).state, expected, this.#holder(targetId))
       return original(db, targetId).state.stop!
     })
     this.#interrupt(targetId)
@@ -183,7 +192,7 @@ export class Publisher {
       if (!r.batchId) return
       const t = original(db, r.ids[index]!).state
       check(key(t) === key(w.subject))
-      stop(db, t, t.version, this.#store.term)
+      stop(db, t, t.version, this.#holder(t.targetId))
       return t.targetId
     })
     if (stopped) this.#interrupt(stopped)
@@ -259,7 +268,7 @@ export class Publisher {
     const { targetId, version } = t
     const manual = mode === 'HANDOFF'
     const lookup = mode === 'VERIFY_ONLY'
-    let owner: Claim | undefined, pending: Promise<void> | undefined
+    let pending: Promise<void> | undefined
     const current = (db: DatabaseSync, now: number) => {
       const loaded = original(db, targetId)
       check(loaded.command.payloadDigest === c.payloadDigest, 'CHANGED_COMMAND')
@@ -268,19 +277,20 @@ export class Publisher {
     }
     try {
       if (lookup) {
-        this.#decide(term, 'LOOKUP', c, [target], (db, now) => {
+        const d = this.#decide(term, 'LOOKUP', c, [target], (db, now) => {
           const record = current(db, now)
           expect(record.state, version)
           const op = issued(record.state)
           requireThat(op && (op.permit || op.action.step === 'HANDOFF'), 'NO_LOOKUP')
           life.operationId = op.operationId
           return delivery(record, op.operationId)
-        }, d => { pending = this.#adapter.lookup(d, life.signal) })
+        })
+        pending = this.#adapter.lookup(d, life.signal)
       } else {
         const bytes = await life.material(this.#media, target, target.steps[t.operations.length]!)
         life.signal.throwIfAborted()
         const token = this.#decide(term, manual ? 'HANDOFF' : 'CLAIM', c, [target], (db, now) =>
-          claim(db, current(db, now), version, term, manual), v => { owner = v; life.operationId = v.op })
+          claim(db, current(db, now), version, term, manual), v => { life.claim = v; life.operationId = v.op })
         if (!manual) {
           await this.#checkpoint?.('INTENT', targetId)
           life.signal.throwIfAborted()
@@ -288,19 +298,19 @@ export class Publisher {
         }
         await this.#checkpoint?.(manual ? 'HANDOFF' : 'PERMITTED', targetId)
         life.signal.throwIfAborted()
-        this.#decide(term, manual ? 'DISPLAY' : 'DELIVER', c, [target], (db, now) => {
+        const d = this.#decide(term, manual ? 'DISPLAY' : 'DELIVER', c, [target], (db, now) => {
           const record = current(db, now)
           verifyClaim(db, record, token, manual, !manual)
           return delivery(record, token.op)
-        }, d => {
-          pending = manual ? this.#adapter.handoff(d, bytes, life.signal) :
-            this.#adapter.perform(d, bytes, life.signal)
         })
+        pending = manual ? this.#adapter.handoff(d, bytes, life.signal) :
+          this.#adapter.perform(d, bytes, life.signal)
       }
     } catch (error) { errors.push(error) }
     if (pending) {
       try { await pending } catch (error) { errors.push(error) }
     }
+    const owner = life.claim
     if (pending || owner) {
       try { this.#drain() } catch (error) { errors.push(error) }
     }
@@ -312,7 +322,7 @@ export class Publisher {
       const t = original(db, owner.id).state
       const op = issued(t)
       if (op?.operationId !== owner.op || op.status !== 'IN_FLIGHT') return
-      const unsent = !op.permit && this.#store.term === owner.term && live(db, owner) && t.version === owner.version
+      const unsent = canAttest(db, t, this.#holder(owner.id))
       settle(t, unsent ? 'NOT_SENT' : 'UNKNOWN')
       forget(db, owner.id)
       save(db, t)

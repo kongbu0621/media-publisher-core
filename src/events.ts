@@ -2,8 +2,8 @@ import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { content, copy, exact, freeze, hash, id, integer, key, requireThat } from './contract.js'
 import type { Action, RemoteObject, TargetKey } from './contract.js'
-import { asset, forget, issued, original, save, settle } from './ledger.js'
-import type { Original, Status } from './ledger.js'
+import { asset, forget, issued, observations, original, save, settle, verifyObservation } from './ledger.js'
+import type { Operation, Original, Status } from './ledger.js'
 import { all, change, check, one } from './sqlite.js'
 
 export type Result = Exclude<Status, 'QUEUED' | 'HANDOFF_PENDING' | 'HANDOFF' | 'IN_FLIGHT' | 'CANCELLED'>
@@ -55,20 +55,57 @@ export function receipt(input: Receipt): Receipt {
   return freeze(e)
 }
 
-function ordering(old: Receipt, e: Receipt): 'old' | 'advance' | 'dispute' {
-  if (old.workId && e.workId && old.workId !== e.workId) return 'dispute'
-  if (old.object && e.object && digest(old.object) !== digest(e.object)) return 'dispute'
-  if (e.status === 'UNKNOWN') return 'old'
-  if (old.status === 'UNKNOWN') return 'advance'
-  if (negative(old.status) !== negative(e.status)) return 'dispute'
-  if (old.revision !== null && e.revision !== null && e.revision < old.revision) return 'old'
+type Order = 'old' | 'advance' | 'dispute'
+
+function older(e: Receipt, old: Receipt) {
+  return old.revision !== null && e.revision !== null && e.revision < old.revision
+}
+
+// Inconclusive polls are evidence of uncertainty, not newer platform facts.
+// Only a definite negative can release protection. It must supersede every
+// outstanding unknown and cannot erase a known remote work or object.
+function negativeOrder(e: Receipt, old: Receipt | null, history: Receipt[]): Order {
+  if (old && older(e, old)) return 'old'
+  if (history.some(item => item.workId || item.object)) return 'dispute'
+  if (old?.status === 'UNKNOWN') {
+    return history.every(item => item.status !== 'UNKNOWN' || older(item, e)) ? 'advance' : 'dispute'
+  }
+  if (!old) return 'advance'
+  return negative(old.status) ? progression(old, e) : 'dispute'
+}
+
+// Compare revisions only between actual outcomes. A stale positive still
+// contradicts an earlier release, including a predecessor's transfer.
+function progression(old: Receipt, e: Receipt): Order {
+  if (older(e, old)) return 'old'
   if (old.status === e.status && old.workId === e.workId && old.visibility === e.visibility) {
-    // Keep the latest revision even if its visible effect has not changed.
     return e.revision !== null && (old.revision === null || e.revision > old.revision) ? 'advance' : 'old'
   }
   if (e.revision === null || old.revision === null || old.revision === e.revision ||
     stages.indexOf(e.status) < stages.indexOf(old.status)) return 'dispute'
   return 'advance'
+}
+
+function ordering(op: Operation, e: Receipt, history: Receipt[]): Order {
+  const old = op.latest
+  if (history.some(item => item.workId && e.workId && item.workId !== e.workId)) return 'dispute'
+  if (old?.object && e.object && digest(old.object) !== digest(e.object)) return 'dispute'
+  if (negative(e.status)) return negativeOrder(e, old, history)
+
+  if (e.status === 'UNKNOWN') {
+    if (e.workId && negative(op.status)) return 'dispute'
+    if (!old) return negative(op.status) ? 'old' : 'advance'
+    if (old.status !== 'UNKNOWN') return 'old'
+    return progression(old, e)
+  }
+
+  if (negative(op.status)) return 'dispute'
+  if (!old || old.status === 'UNKNOWN') {
+    // A previous negative could have been retained as stale. Do not count
+    // an equally old or unordered contradictory positive as verified.
+    return history.some(item => negative(item.status) && !older(item, e)) ? 'dispute' : 'advance'
+  }
+  return progression(old, e)
 }
 
 function dispute(db: DatabaseSync, affected: Original[]) {
@@ -85,13 +122,6 @@ function dispute(db: DatabaseSync, affected: Original[]) {
     }
   }
   for (const target of ids) check(original(db, target).state.disputed, 'INCOMPLETE_DISPUTE')
-}
-
-function verifyObservation(db: DatabaseSync, e: Receipt) {
-  const row = one<{ body: string; seal: string }>(db,
-    'SELECT body,seal FROM observations WHERE event=? AND id=? AND op=? AND subject=? AND work IS ?',
-    e.eventId, e.targetId, e.operationId, key(e), e.workId)
-  check(row && row.seal === digest(e) && digest(JSON.parse(row.body)) === row.seal, 'MISSING_OBSERVATION')
 }
 
 // false leaves an unmatched original in the host inbox. A duplicate is
@@ -114,14 +144,14 @@ export function observe(db: DatabaseSync, e: Receipt): boolean {
     verifyObservation(db, e)
     return true
   }
-  const others = all<{ id: string }>(db, `SELECT DISTINCT id FROM observations WHERE subject=? AND
-    ((work IS NOT NULL AND work=? AND op<>?) OR (op=? AND work IS NOT NULL AND ? IS NOT NULL AND work<>?))`,
-    key(e), e.workId, e.operationId, e.operationId, e.workId, e.workId)
+  const order = ordering(op, e, observations(db, e.targetId, e.operationId))
+  const others = e.workId === null ? [] : all<{ id: string }>(db,
+    'SELECT DISTINCT id FROM observations WHERE subject=? AND work=? AND op<>?',
+    key(e), e.workId, e.operationId)
   change(db, 'INSERT INTO observations VALUES(?,?,?,?,?,?,?)', e.eventId, e.targetId, e.operationId, key(e),
     e.workId, JSON.stringify(e), digest(e))
-  const order = op.latest ? ordering(op.latest, e) : 'advance'
   const impossible = (!op.permit && op.action.step !== 'HANDOFF' || op.status === 'NOT_SENT') &&
-    !negative(e.status) && e.status !== 'UNKNOWN'
+    !negative(e.status) && (e.status !== 'UNKNOWN' || !!e.workId)
   if (others.length || order === 'dispute' || impossible || t.disputed) {
     dispute(db, [o, ...others.map(r => original(db, r.id))])
   } else if (order === 'advance' && issued(t) === op) {

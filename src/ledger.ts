@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
+import { closeSync, existsSync, openSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { freeze, id, integer, key, Refusal, requireThat } from './contract.js'
@@ -7,7 +8,8 @@ import type { Action, Command, PlannedTarget, RemoteObject, TargetKey } from './
 import type { Receipt } from './events.js'
 import { all, change, check, database, directory, one, transaction } from './sqlite.js'
 
-const schema = `
+const identitySchema = 'CREATE TABLE store_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL) STRICT'
+const schema = `${identitySchema};
 CREATE TABLE commands(
  request TEXT PRIMARY KEY, approval TEXT UNIQUE NOT NULL, batch TEXT UNIQUE,
  data TEXT NOT NULL, seal TEXT NOT NULL
@@ -117,6 +119,35 @@ export function stored(db: DatabaseSync, request: string): RecordSet | undefined
   return freeze(r)
 }
 
+interface ObservationRow {
+  event: string
+  id: string
+  op: string
+  subject: string
+  work: string | null
+  body: string
+  seal: string
+}
+
+export function observations(db: DatabaseSync, id: string, op?: string): Receipt[] {
+  const rows = op === undefined
+    ? all<ObservationRow>(db, 'SELECT * FROM observations WHERE id=? ORDER BY rowid', id)
+    : all<ObservationRow>(db, 'SELECT * FROM observations WHERE id=? AND op=? ORDER BY rowid', id, op)
+  return rows.map(row => {
+    const e = JSON.parse(row.body) as Receipt
+    check(e.eventId === row.event && e.targetId === row.id && e.operationId === row.op &&
+      key(e) === row.subject && e.workId === row.work && digest(e) === row.seal, 'OBSERVATION_MISMATCH')
+    return e
+  })
+}
+
+export function verifyObservation(db: DatabaseSync, e: Receipt) {
+  const row = one<{ body: string; seal: string }>(db,
+    'SELECT body,seal FROM observations WHERE event=? AND id=? AND op=? AND subject=? AND work IS ?',
+    e.eventId, e.targetId, e.operationId, key(e), e.workId)
+  check(row && row.seal === digest(e) && digest(JSON.parse(row.body)) === row.seal, 'MISSING_OBSERVATION')
+}
+
 function verifyFacts(db: DatabaseSync, t: TargetState) {
   const actions = all<{ op: string; step: string; slot: number; part: number; claimed: number; token: string | null }>(db,
     'SELECT a.*,p.token FROM actions a LEFT JOIN permits p USING(op) WHERE a.id=? ORDER BY a.claimed', t.targetId)
@@ -126,9 +157,9 @@ function verifyFacts(db: DatabaseSync, t: TargetState) {
     check(a.op === op.operationId && a.step === op.action.step && a.slot === op.action.slot &&
       a.part === op.action.partId && a.claimed === op.claimed && a.token === op.permit, 'ACTION_MISMATCH')
     if (op.latest) {
-      const event = one<{ body: string; seal: string }>(db, 'SELECT body,seal FROM observations WHERE id=? AND op=? AND event=?',
-        t.targetId, a.op, op.latest.eventId)
-      check(event && event.seal === digest(op.latest) && event.seal === digest(JSON.parse(event.body)), 'MISSING_OBSERVATION')
+      check(op.latest.targetId === t.targetId && op.latest.operationId === a.op &&
+        key(op.latest) === key(t) && digest(op.latest.action) === digest(op.action), 'OBSERVATION_MISMATCH')
+      verifyObservation(db, op.latest)
     }
     if (op.status === 'PUBLISHED') {
       check(op.latest?.status === 'PUBLISHED' && one(db,
@@ -182,10 +213,8 @@ export function view(db: DatabaseSync, o: Original): TargetView {
   const next = t.disputed || ['HANDOFF', 'UNKNOWN', 'IN_FLIGHT', 'REVIEWING', 'ACCEPTED', 'SCHEDULED'].includes(t.state)
     ? 'VERIFY_ONLY' : t.stopped ? 'NONE' : t.state === 'HANDOFF_PENDING' ? 'HANDOFF' :
       ['QUEUED', 'UPLOADED', 'DRAFTED'].includes(t.state) && t.operations.length < o.target.steps.length ? 'RUN' : 'NONE'
-  const observations = all<{ body: string; seal: string }>(db, 'SELECT body,seal FROM observations WHERE id=? ORDER BY rowid', t.targetId)
-    .map(row => { const e = JSON.parse(row.body) as Receipt; check(digest(e) === row.seal); return e })
   return freeze({
-    ...t, verified, effect, next, observations,
+    ...t, verified, effect, next, observations: observations(db, t.targetId),
     reports: all<ManualReport>(db, 'SELECT source,work,time FROM reports WHERE id=? ORDER BY rowid', t.targetId),
     cleanup: all<{ op: string | null; resource: string }>(db, 'SELECT op,resource FROM cleanup WHERE id=? ORDER BY rowid', t.targetId)
   })
@@ -210,12 +239,35 @@ export class Ledger {
   term: string | undefined
   constructor(path: string, initialize: boolean) {
     const dir = directory(path)
-    this.#lock = new DatabaseSync(join(dir, 'controller.sqlite'))
+    const lock = join(dir, 'controller.sqlite')
+    const file = join(dir, 'execution.sqlite')
+    const fresh = !existsSync(lock)
+    if (fresh) {
+      // Only the creator of the lock file can initialize an empty ledger.
+      // An interrupted bootstrap must never be mistaken for a new history.
+      check(initialize && !existsSync(file), 'MISSING_STORE')
+      closeSync(openSync(lock, 'wx', 0o600))
+    } else {
+      check(realpathSync(lock) === lock && statSync(lock).nlink === 1, 'ALIASED_STORE')
+      check(existsSync(file), 'MISSING_STORE')
+    }
+    this.#lock = new DatabaseSync(lock)
     try {
+      if (fresh) transaction(this.#lock, () => {
+        this.#lock.exec(identitySchema)
+        change(this.#lock, 'INSERT INTO store_identity VALUES(1,?)', randomUUID())
+      })
       try { this.#lock.exec('BEGIN IMMEDIATE') }
       catch (cause) { throw new Error('CONTROLLER_BUSY', { cause }) }
-      this.db = database(dir, 'execution.sqlite', schema, initialize)
+      const identity = 'SELECT id FROM store_identity WHERE singleton=1'
+      check(one(this.#lock, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='store_identity'"), 'STORE_MISMATCH')
+      const storedId = one<{ id: string }>(this.#lock, identity)?.id
+      check(storedId, 'STORE_MISMATCH')
+      this.db = database(dir, 'execution.sqlite', schema, fresh)
       try {
+        if (fresh) transaction(this.db, () => change(this.db, 'INSERT INTO store_identity VALUES(1,?)', storedId))
+        check(one(this.db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='store_identity'") &&
+          one<{ id: string }>(this.db, identity)?.id === storedId, 'STORE_MISMATCH')
         this.db.exec('CREATE TEMP TABLE live(id TEXT PRIMARY KEY, op TEXT UNIQUE NOT NULL, token TEXT NOT NULL, term TEXT NOT NULL, version INTEGER NOT NULL) STRICT')
       } catch (e) { this.db.close(); throw e }
     } catch (error) {
@@ -269,8 +321,29 @@ export function save(db: DatabaseSync, t: TargetState) {
   change(db, 'INSERT INTO history VALUES(?,?,?)', t.targetId, t.version, digest(t))
   check(digest(original(db, t.targetId).state) === digest(t), 'INCOMPLETE_UPDATE')
 }
+function verifyReuse(db: DatabaseSync, o: Original) {
+  const reuse = o.target.input.previous?.reuse
+  if (!reuse?.length) return
+  // A continuation can inherit objects across several generations. Verify
+  // the actual producer of each object, not just the last holder's copy.
+  const producers = new Set(reuse.map(ref => ref.targetId))
+  const proven = new Set<string>()
+  for (const id of producers) {
+    const source = original(db, id)
+    const state = source.state
+    requireThat(state.stopped && !state.disputed && key(state) === key(o.state) &&
+      asset(source) === asset(o), 'INVALID_REUSE')
+    for (const op of state.operations) {
+      if (op.permit && op.latest?.object && (op.status === 'UPLOADED' || op.status === 'DRAFTED'))
+        proven.add(digest(op.latest.object))
+    }
+  }
+  requireThat(reuse.every(ref => proven.has(digest(ref))), 'INVALID_REUSE')
+}
+
 export function owns(db: DatabaseSync, o: Original) {
   const t = o.state
+  verifyReuse(db, o)
   requireThat(!one(db, `SELECT 1 FROM observations e JOIN targets t ON e.id=t.id
     WHERE t.subject=? AND t.asset=? AND json_extract(e.body,'$.status')='PUBLISHED'`, key(t), asset(o)) &&
     !t.disputed &&
@@ -344,13 +417,22 @@ export function register(db: DatabaseSync, c: Command, withdrawn: boolean): Reco
     all(db, 'SELECT id FROM targets WHERE request=?', request).length === ids.length, 'INCOMPLETE_BATCH')
   for (const t of initial) {
     const o = original(db, t.targetId, saved)
+    verifyReuse(db, o)
     check(digest(o.state) === digest(t) && one(db,
       'SELECT 1 FROM guards WHERE subject=? AND asset=? AND owner=?', key(t), video, t.targetId), 'INCOMPLETE_BATCH')
   }
   return saved
 }
 
-export function stop(db: DatabaseSync, t: TargetState, expected: number, term?: string) {
+// A ledger row or even an otherwise matching TEMP row is insufficient.
+// Only the active caller can supply the matching secret for this term.
+export function canAttest(db: DatabaseSync, t: TargetState, holder?: Claim) {
+  const op = issued(t)
+  return !!holder && holder.id === t.targetId && holder.version === t.version &&
+    holder.op === op?.operationId && op.status === 'IN_FLIGHT' && !op.permit && live(db, holder)
+}
+
+export function stop(db: DatabaseSync, t: TargetState, expected: number, holder?: Claim) {
   version(expected)
   if (t.stopped) return
   expect(t, expected, 1)
@@ -358,9 +440,7 @@ export function stop(db: DatabaseSync, t: TargetState, expected: number, term?: 
   if (!current) t.state = !t.objects.length ? 'CANCELLED' :
     t.objects.at(-1)?.action.step === 'DRAFT' ? 'DRAFTED' : 'UPLOADED'
   if (current?.status === 'IN_FLIGHT' && !current.permit) {
-    const proof = term && one(db, 'SELECT 1 FROM live WHERE id=? AND op=? AND version=? AND term=?',
-      t.targetId, current.operationId, t.version, term)
-    settle(t, proof ? 'NOT_SENT' : 'UNKNOWN')
+    settle(t, canAttest(db, t, holder) ? 'NOT_SENT' : 'UNKNOWN')
   }
   forget(db, t.targetId)
   t.stopped = true

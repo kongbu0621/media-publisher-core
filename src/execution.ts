@@ -3,7 +3,7 @@ import { ResourceScope } from '@kongbu0621/async-resource-scope'
 import { digest, evaluate } from '@kongbu0621/media-platform-specs'
 import { content, freeze, requireThat } from './contract.js'
 import type { Action, FileRef, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
-import type { Original } from './ledger.js'
+import type { Claim, Original } from './ledger.js'
 
 export interface Reader {
   read(): Promise<Uint8Array>
@@ -31,8 +31,10 @@ export interface Adapter {
 export function revision(t: PlannedTarget) {
   return digest([t.input.profile, t.input.capabilities])
 }
-export function checkAdapter(adapter: Adapter, t: PlannedTarget, now: number, query: boolean) {
+export function checkAdapter(adapter: Adapter, t: PlannedTarget) {
   requireThat(adapter.describe(t) === revision(t) && adapter.checkIdentity(t) === t.stableAccountId, 'ADAPTER_CHANGED')
+}
+export function checkEvidence(t: PlannedTarget, now: number, query: boolean) {
   if (query) {
     const { profile, fields, capabilities } = t.input
     const d = evaluate(profile, {}, fields, { ...capabilities, requested: ['QUERY'] }, now)
@@ -63,6 +65,7 @@ export class Lifetime {
   readonly interrupt = new AbortController()
   readonly finished = Promise.withResolvers<void>()
   operationId: string | null = null
+  claim?: Claim
   constructor() {
     this.scope.defer('interrupt', () => this.interrupt.abort(), 0)
   }
