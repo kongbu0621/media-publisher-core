@@ -6,7 +6,18 @@ import assert from 'node:assert/strict'
 
 // Independent compiled copies. Only a failing assertion kills a mutation.
 const mutations = [
-  ['authority', 'o.ledger === ledger && previous === o.host', 'o.ledger === ledger', 'authority', 'durable ownership remove'],
+  ['ledger', "check(one(db, 'SELECT 1 FROM execution_intent WHERE singleton=1 AND seal=?', seal), 'EXECUTION_MISMATCH');",
+    'void 0;', 'pairing-intent', 'interrupted host pin'],
+  ['custody', "check(r.id === h.peer, 'CUSTODY_MISMATCH');", 'void 0;', 'custody', 'empty receiver'],
+  ['custody', 'h && h.id === read(source)?.id', 'h', 'custody', 'empty source'],
+  ['ports', 'item.command === command && key(item.subject) === key(subject)', 'true', 'withdrawal-proof', 'required for redirect'],
+  ['ports', 'localAuthority(host)?.checkStop(item, true);','void 0;', 'withdrawal-proof', 'skip request'],
+  ['engine', "check(!expected.size, 'INCOMPLETE_SYNC');", 'void 0;', 'withdrawal-proof', 'before stop partial'],
+  ['engine', 'local?.checkAccepted(accepted);', 'void 0;', 'custody-batch', 'partial acknowledgeBatch'],
+  ['host', 'rows.length === distinct.length && rows.every', 'distinct.length <= rows.length || rows.every', 'custody-batch', 'partial inbox'],
+  ['host', "check(this.#synced, 'INCOMPLETE_SYNC');", 'void 0;', 'custody-edges', 'skipped synchronization'],
+  ...['sender','host'].map(side => ['ports', 'batch.get(e.eventId) === digest(e)', 'true', 'custody-edges', 'original at ' + side]),
+  ['authority', 'o.ledger === ledger && previous === o.host', 'o.ledger === ledger', ['authority','custody-edges'], 'durable ownership remove'],
   ['authority', 'o.seal === digest([o.host, location, o.ledger, o.paired])', 'true', 'authority', 'durable ownership host'],
   ['authority', '!rows.length', 'true', 'authority', 'explicit lookup never'],
   ['authority', 'requireThat(prior.active,', 'requireThat(true,', 'authority', 'explicit lookup never'],
@@ -17,7 +28,7 @@ const mutations = [
   ['host', "a.scope.requestId === request && key(a.scope) === k", 'false', 'authority', 'conditioned grant'],
   ['host', "r.subject === key(a.scope) && r.pending", 'false', 'authority', 'pending withdrawal requires'],
   ['host', 'if (saved.last !== sampled)', 'if (false)', 'commit-live', 'a peer changed the clock'],
-  ['ports', 'proof.host === host', 'true', 'authority', 'matched ledger still requires original host object receipt'],
+  ['ports', "proof.host === host, 'UNCOORDINATED_RECEIVER'", "true, 'UNCOORDINATED_RECEIVER'", 'authority' , 'matched ledger still requires original host object receipt'],
   ['ports', '!admission && !authorities.has(host)', '!admission', 'commit-live', 'live DIRECT dispatch copied'],
   ['decision', 'attest();\n            store.ready(term);', 'store.ready(term);', 'commit-live', 'live STAGED receipt account'],
   ['decision', 'finishDecision(host, challenge, options.accept);', 'if (options.accept) finishDecision(host, challenge, options.accept);',
@@ -122,9 +133,9 @@ const mutations = [
     'receipt-batch', 'independent readback'],
   ['events', 'original(db, id, commands)', 'original(db, id)', 'receipt-batch', 'one command per pass'],
   ['engine', "this.#stopReply(() => this.#host.withdraw(c, chosen), 'request');", 'this.#host.withdraw(c, chosen);',
-    'final-port', 'synchronous failure of withdraw'],
+    'final-port', 'synchronous failure of withdraw|controller refuses reentry inside withdraw'],
   ['engine', "this.#stopReply(() => this.#host.confirmStop(w), 'ack');", 'this.#host.confirmStop(w);',
-    'final-port', 'synchronous failure of confirmStop'],
+    'final-port', 'synchronous failure of confirmStop|controller refuses reentry inside confirmStop'],
   ['engine', 'const deliver = manual ? this.#adapter.handoff : this.#adapter.perform;',
     'const deliver = (...args) => (manual ? this.#adapter.handoff(...args) : this.#adapter.perform(...args));',
     'final-port', 'final approval follows local port resolution for perform'],
@@ -233,9 +244,9 @@ const mutations = [
   ['host', '[stamp, this.#source.progress()]', '[stamp, null]', 'admission', 'warm recovery source'],
   ['host', '!this.#senderEvents().length && !pending(this.#source.db).length', 'true',
     'admission', 'no acknowledgment'],
-  ['host', "check(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED');", 'void 0;', 'admission', 'changing queue'],
+  ['host', "check(this.#evidenceVersion() === snapshot, 'EVIDENCE_CHANGED');", 'void 0;', ['admission','custody-edges'], 'changing queue'],
   ['host', 'this.#unchanged(snapshot);\n                    const now = this.#decisionTime(epoch, saved);',
-    'const now = this.#decisionTime(epoch, saved);', 'admission', 'unstable snapshot'],
+    'const now = this.#decisionTime(epoch, saved);', ['admission','custody-edges'], 'unstable snapshot'],
   ['host', 'this.#unchanged(snapshot);\n                    if (isFinalCheck(q.point))',
     'if (isFinalCheck(q.point))', 'admission', 'inside the decision fences DELIVER'],
   ['host', 'return this.#host.snapshot(() => {', 'return (read => read())(() => {', 'admission', 'unverified withdrawal'],
@@ -311,14 +322,15 @@ try {
   const run = (args) => spawnSync(process.execPath, ['--test', '--test-reporter=spec', ...args], {
     cwd: dir, encoding: 'utf8', timeout: 60000
   })
-  const baseline = run([...new Set(mutations.map(m => 'test/' + m[3] + '.test.mjs'))])
+  const tests = files => [files].flat().map(file => 'test/' + file + '.test.mjs')
+  const baseline = run([...new Set(mutations.flatMap(m => tests(m[3])))])
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr)
   for (const [module, from, to, file, pattern] of mutations) {
     const path = join(dir, 'dist', module + '.js')
     const source = readFileSync(path, 'utf8')
     assert.equal(source.split(from).length, 2, from)
     writeFileSync(path, source.replace(from, to))
-    const r = run(['--test-name-pattern=' + pattern, 'test/' + file + '.test.mjs'])
+    const r = run(['--test-name-pattern=' + pattern, ...tests(file)])
     writeFileSync(path, source)
     assert.ifError(r.error)
     assert.ok(r.status === 1 && /AssertionError|ERR_ASSERTION/.test(r.stdout) &&

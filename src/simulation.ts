@@ -7,7 +7,7 @@ import type { PlannedTarget } from './contract.js'
 import { receipt, type Receipt } from './events.js'
 import { checkBorrow, receive, revision, settlement, type Adapter, type Delivery } from './execution.js'
 import { bindReceiver } from './host.js'
-import { readBatch, type Sender } from './ports.js'
+import { checkReceipts, readBatch, type Sender } from './ports.js'
 import { SimulationStore } from './queue.js'
 import { all, check, directory, isolatedChange, one, transaction } from './sqlite.js'
 export { SimulatedHost } from './host.js'
@@ -200,6 +200,7 @@ export class SimulatedPlatform implements Adapter, Sender {
   acknowledge(e: Receipt) { this.#acknowledge([e]) }
   acknowledgeBatch(events: readonly Receipt[]) { this.#acknowledge(readBatch(events, receipt)) }
   #acknowledge(events: readonly Receipt[]) {
+    checkReceipts(this,events)
     if (!events.length) return
     this.#store.write(() => {
       for (const e of events) {

@@ -12,7 +12,7 @@ import { checkWindow } from './execution.js'
 import { receipt, uniqueReceipts, type Receipt } from './events.js'
 import { all, check, directory, isolatedChange, one, scopedChange } from './sqlite.js'
 import { SimulationStore } from './queue.js'
-import { bindAuthority, checkRequest, stopOwner, isFinalCheck, readBatch, recordDecision, type Finalizer, type Host, type Challenge, type Reply, type Sender, type Withdrawal } from './ports.js'
+import { bindAuthority, checkReceipts, confirmReceipts, checkRequest, stopOwner, isFinalCheck, readBatch, recordDecision, type Finalizer, type Host, type Challenge, type Reply, type Sender, type Withdrawal } from './ports.js'
 
 // Only the built-in simulator can additionally check the underlying
 // SQLite commits without re-entering a sender port after the last sample.
@@ -620,11 +620,11 @@ export class SimulatedHost implements Host {
     if (incoming.length) {
       keep(this.#source, incoming)
       syncResult(this.#options.checkpoint?.('RETAINED'))
-      handover(this.#source, incoming, () => {
+      handover(this.#source, incoming, () => confirmReceipts(this.#sender, incoming, () => {
         if (incoming.length === 1) return this.#sender.acknowledge(incoming[0]!)
         if (this.#sender.acknowledgeBatch) return this.#sender.acknowledgeBatch(incoming)
         for (const e of incoming) syncResult(this.#sender.acknowledge(e))
-      })
+      }))
     }
     const retained = this.#verified(this.#source.checked('pending', () => pending(this.#source.db)))
     if (retained.length) {
@@ -646,6 +646,7 @@ export class SimulatedHost implements Host {
   acknowledgeBatch(events: readonly Receipt[]) { this.#acknowledge(readBatch(events, receipt)) }
   #acknowledge(events: readonly Receipt[]) {
     if (!events.length) return
+    checkReceipts(this,events)
     for (const e of events) check(syncResult(this.verify(e)) === true, 'UNVERIFIED_INBOX')
     syncResult(this.#options.checkpoint?.('ACK'))
     remove(this.#host, events)

@@ -17,7 +17,7 @@ import type { Claim, ManualReport, Original, TargetState, TargetView } from './l
 import { requireCurrentMedia, delivery, Lifetime, objectsValid } from './execution.js'
 import type { Adapter, Delivery, Media } from './execution.js'
 import { observeBatch, receipt } from './events.js'
-import { localAuthority, preflight, proveStop, requestStop, readBatch, type Checkpoint, type Host, type Withdrawal } from './ports.js'
+import { confirmReceipts, localAuthority, preflight, proveStop, requestStop, readBatch, type Checkpoint, type Host, type Withdrawal } from './ports.js'
 import { change, check, directory, one, scopedChange, transaction } from './sqlite.js'
 
 export { createPlan, createPlan as plan, approvalFor, Refusal } from './contract.js'
@@ -169,11 +169,14 @@ export class Publisher {
       local?.checkInbox(pending)
       if (!pending.length) return
       const accepted = this.#store.write(db => observeBatch(db, pending))
-      if (accepted.length) this.#bound()
-      if (accepted.length > 1 && this.#host.acknowledgeBatch) {
-        syncResult(this.#host.acknowledgeBatch(Object.freeze(accepted)))
-      } else for (const e of accepted) syncResult(this.#host.acknowledge(e))
-      if (accepted.length) local?.checkAccepted(accepted)
+      if (!accepted.length) return
+      this.#bound()
+      confirmReceipts(this.#host, accepted, () => {
+        if (accepted.length > 1 && this.#host.acknowledgeBatch) {
+          syncResult(this.#host.acknowledgeBatch(Object.freeze(accepted)))
+        } else for (const e of accepted) syncResult(this.#host.acknowledge(e))
+      })
+      local?.checkAccepted(accepted)
     } catch (error) {
       this.#store.term = undefined
       throw error

@@ -1,3 +1,4 @@
+import { digest } from '@kongbu0621/media-platform-specs'
 import type { LookupRequest } from './authority.js'
 import { isProxy } from 'node:util/types'
 import { key, requireThat, syncResult } from './contract.js'
@@ -23,6 +24,21 @@ export interface Challenge {
 // Only the built-in authority participates in these local reservations.
 export interface Acceptance { receiver: Sender; commit: () => void }
 export type Finalizer = (admission?: Acceptance) => void
+// A synchronous forwarder can split a batch, but cannot substitute an
+// unmatched original or an arrival that was never in the accepted set.
+const acknowledgements = new WeakMap<object, Map<string,string>>()
+export function confirmReceipts(port: object, events: readonly Receipt[], send: () => void) {
+  requireThat(!acknowledgements.has(port), 'ACK_SCOPE')
+  acknowledgements.set(port, new Map(events.map(e => [e.eventId,digest(e)])))
+  try { return send() } finally { acknowledgements.delete(port) }
+}
+export function checkReceipts(port: object, events: readonly Receipt[]) {
+  const batch = acknowledgements.get(port)
+  if (batch) for (const e of events) {
+    requireThat(batch.get(e.eventId) === digest(e), 'ACK_SCOPE')
+    batch.delete(e.eventId)
+  }
+}
 const requests = new WeakMap<Host, Withdrawal>()
 const stops = new WeakMap<Withdrawal, {host: Host; storeId: string}>()
 export function requestStop(host: Host, item: Withdrawal, send: () => void) {
