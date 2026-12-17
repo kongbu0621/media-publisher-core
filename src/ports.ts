@@ -1,6 +1,6 @@
 import type { LookupRequest } from './authority.js'
 import { isProxy } from 'node:util/types'
-import { requireThat, syncResult } from './contract.js'
+import { key, requireThat, syncResult } from './contract.js'
 import type { Command, TargetKey } from './contract.js'
 import type { Receipt } from './events.js'
 
@@ -23,22 +23,44 @@ export interface Challenge {
 // Only the built-in authority participates in these local reservations.
 export interface Acceptance { receiver: Sender; commit: () => void }
 export type Finalizer = (admission?: Acceptance) => void
-const stops = new WeakMap<Withdrawal, string>()
-export function proveStop(item: Withdrawal, storeId: string, ack: () => void) {
-  stops.set(item, storeId)
-  try { ack() } finally { stops.delete(item) }
+const requests = new WeakMap<Host, Withdrawal>()
+const stops = new WeakMap<Withdrawal, {host: Host; storeId: string}>()
+export function requestStop(host: Host, item: Withdrawal, send: () => void) {
+  requireThat(!requests.has(host), 'UNCONFIRMED_STOP')
+  requests.set(host, item)
+  try {
+    send()
+    localAuthority(host)?.checkStop(item, true)
+  } finally { requests.delete(host) }
 }
-export function stopOwner(item: Withdrawal) {
-  const store = stops.get(item)
+export function checkRequest(host: Host, command: Command, subject: TargetKey) {
+  const item = requests.get(host)
+  if (item) requireThat(item.command === command && key(item.subject) === key(subject), 'UNCONFIRMED_STOP')
+}
+export function proveStop(host: Host, item: Withdrawal, storeId: string, ack: () => void) {
+  stops.set(item, {host, storeId})
+  try {
+    ack()
+    const local = localAuthority(host)
+    if (local) {
+      requireThat(!stops.has(item), 'UNCONFIRMED_STOP')
+      local.checkStop(item, false)
+    }
+  } finally { stops.delete(item) }
+}
+export function stopOwner(host: Host, item: Withdrawal) {
+  const proof = stops.get(item)
+  requireThat(proof && proof.host === host, 'UNCONFIRMED_STOP')
   stops.delete(item)
-  requireThat(store, 'UNCONFIRMED_STOP')
-  return store
+  return proof.storeId
 }
 interface LocalAuthority {
   preflight(root: string): void
   select(store: string, empty: boolean): string
   paired(store: string): string
   prepareCustody(adapter: object): void
+  checkStop(item: Withdrawal, pending: boolean): void
+  stops(): Withdrawal[]
 }
 const authorities = new WeakMap<Host, LocalAuthority>()
 const decisions = new WeakMap<Challenge, { host: Host; finish: Finalizer } | null>()

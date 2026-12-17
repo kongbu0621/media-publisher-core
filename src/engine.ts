@@ -17,7 +17,7 @@ import type { Claim, ManualReport, Original, TargetState, TargetView } from './l
 import { requireCurrentMedia, delivery, Lifetime, objectsValid } from './execution.js'
 import type { Adapter, Delivery, Media } from './execution.js'
 import { observeBatch, receipt } from './events.js'
-import { localAuthority, preflight, proveStop, readBatch, type Checkpoint, type Host, type Withdrawal } from './ports.js'
+import { localAuthority, preflight, proveStop, requestStop, readBatch, type Checkpoint, type Host, type Withdrawal } from './ports.js'
 import { change, check, directory, one, scopedChange, transaction } from './sqlite.js'
 
 export { createPlan, createPlan as plan, approvalFor, Refusal } from './contract.js'
@@ -142,6 +142,12 @@ export class Publisher {
         const chosen = Object.freeze({ platform: subject.platform, stableAccountId: subject.stableAccountId })
         return Object.freeze({ command: c, subject: chosen })
       })
+      const local = localAuthority(this.#host)
+      if (local) {
+        const expected = new Set(local.stops().map(w => binding(w.command, w.subject)))
+        for (const item of withdrawals) check(expected.delete(binding(item.command,item.subject)), 'INCOMPLETE_SYNC')
+        check(!expected.size, 'INCOMPLETE_SYNC')
+      }
       if (withdrawals.length) {
         const revoked = new Set(withdrawals.map(w => binding(w.command, w.subject)))
         const pending = this.#bar(active => revoked.has(active.binding))
@@ -269,13 +275,18 @@ export class Publisher {
       // A host may commit and synchronously flush a buffered call
       // before it returns the withdrawal reply.
       this.#withdrawing = binding(c, chosen)
-      try { this.#stopReply(() => this.#host.withdraw(c, chosen), 'request') }
-      finally { this.#withdrawing = undefined }
-      this.#stopWithdrawal({ command: c, subject: chosen })
+      const item = Object.freeze({ command: c, subject: chosen })
+      try {
+        requestStop(this.#host, item, () => {
+          this.#stopReply(() => this.#host.withdraw(c, chosen), 'request')
+        })
+      } finally { this.#withdrawing = undefined }
+      this.#stopWithdrawal(item)
     } catch (error) {
       // A lost reply can follow a committed revocation. Interrupt the
       // original call only. Never invent a durable STOP or acknowledge it.
       if (!grantRefused(error)) {
+        this.#store.term = undefined
         const match = binding(c, chosen)
         for (const id of this.#bar(active => active.binding === match)) this.#interrupt(id)
       }
@@ -294,7 +305,7 @@ export class Publisher {
       return { t, expected: t.version }
     })
     this.#bound()
-    proveStop(w, this.#store.identity, () => {
+    proveStop(this.#host, w, this.#store.identity, () => {
       this.#stopReply(() => this.#host.confirmStop(w), 'ack')
     })
   }

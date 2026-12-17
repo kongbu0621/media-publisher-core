@@ -12,7 +12,7 @@ import { checkWindow } from './execution.js'
 import { receipt, uniqueReceipts, type Receipt } from './events.js'
 import { all, check, directory, isolatedChange, one, scopedChange } from './sqlite.js'
 import { SimulationStore } from './queue.js'
-import { bindAuthority, stopOwner, isFinalCheck, readBatch, recordDecision, type Finalizer, type Host, type Challenge, type Reply, type Sender, type Withdrawal } from './ports.js'
+import { bindAuthority, checkRequest, stopOwner, isFinalCheck, readBatch, recordDecision, type Finalizer, type Host, type Challenge, type Reply, type Sender, type Withdrawal } from './ports.js'
 
 // Only the built-in simulator can additionally check the underlying
 // SQLite commits without re-entering a sender port after the last sample.
@@ -176,6 +176,12 @@ export class SimulatedHost implements Host {
     }
     bindAuthority(this, {
       preflight,
+      stops: () => this.#withdrawals(),
+      checkStop: (item, pending) => this.#host.snapshot(() => {
+        const c = grant(this.#db, item.command.requestId).c
+        const row = checkedRevocations(this.#db,c).find(r => r.subject === key(item.subject))
+        check(c.payloadDigest === item.command.payloadDigest && row?.pending === Number(pending), 'UNCONFIRMED_STOP')
+      }),
       prepareCustody: adapter => {
         const actual = receivers.get(adapter)
         if (actual && this.#receiver) check(actual === this.#receiver, 'RECEIVER_MISMATCH')
@@ -332,8 +338,12 @@ export class SimulatedHost implements Host {
   revoke(requestId: string, subject: TargetKey) {
     this.#revoke(requestId, subject)
   }
-  withdraw(c: Command, subject: TargetKey) { this.#revoke(c.requestId, subject, c) }
-  withdrawals() {
+  withdraw(c: Command, subject: TargetKey) {
+    checkRequest(this,c,subject)
+    this.#revoke(c.requestId, subject, c)
+  }
+  withdrawals() { return this.#withdrawals() }
+  #withdrawals() {
     return this.#host.snapshot(() => {
       // The two queues must agree. Looking only at pending revocations
       // would miss a deleted stop. Completed grants need no plan replay.
@@ -351,7 +361,7 @@ export class SimulatedHost implements Host {
   }
   confirmStop(w: Withdrawal) {
     this.#host.write(() => {
-      requireOwner(this.#db, this.#location, stopOwner(w))
+      requireOwner(this.#db, this.#location, stopOwner(this,w))
       const request = w.command.requestId
       check(grant(this.#db, request).c.payloadDigest === w.command.payloadDigest)
       checkedRevocations(this.#db, w.command)
