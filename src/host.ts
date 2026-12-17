@@ -1,3 +1,4 @@
+import { checkSource, custody, migrate, provision, type LegacyCustody } from './custody.js'
 import { approvalSnapshot, authoritySchema, closeQueries, issueQuery, pair, queryEpoch, requireOwner, selectOwner,
   type LookupScope, type LookupTerms } from './authority.js'
 import { randomUUID } from 'node:crypto'
@@ -15,7 +16,7 @@ import { bindAuthority, stopOwner, isFinalCheck, readBatch, recordDecision, type
 
 // Only the built-in simulator can additionally check the underlying
 // SQLite commits without re-entering a sender port after the last sample.
-const receivers = new WeakMap<Sender, SimulationStore>()
+const receivers = new WeakMap<object, SimulationStore>()
 export function bindReceiver(sender: Sender, store: SimulationStore) {
   receivers.set(sender, store)
 }
@@ -126,6 +127,8 @@ export interface HostOptions {
   executionDirectory?: string
   /** Only for an unpaired old host. Supply an independently verified ledger ID. */
   legacyExecutionId?: string
+  /** Original source and receiver commit stamps from a stopped legacy deployment. */
+  legacyCustody?: LegacyCustody
   clock?: () => number
   /** For a worker using a live supervising process. Never reload an epoch from disk. */
   current?: (nonce: string) => { nonce: string; epoch: string; active: boolean }
@@ -143,6 +146,7 @@ export class SimulatedHost implements Host {
   readonly #execution: string
   readonly #legacy: string|undefined
   readonly #sender: Sender
+  #receiver: SimulationStore | undefined
   readonly #options: HostOptions
   readonly #epoch = randomUUID()
   readonly #blocked = new Set<string>()
@@ -155,11 +159,14 @@ export class SimulatedHost implements Host {
     this.#location = digest([dir, this.#execution])
     this.#legacy = options.legacyExecutionId
     this.#sender = sender
+    this.#receiver = receivers.get(sender)
     this.#options = options
     check(existsSync(join(dir, 'host.sqlite')) === existsSync(join(dir, 'source.sqlite')), 'MISSING_STORE')
     this.#host = new SimulationStore(dir, 'host', schema + ';' + authoritySchema(this.#location), options.initialize === true)
     try { this.#source = new SimulationStore(dir, 'source', source, options.initialize === true) }
     catch (e) { this.#host.close(); throw e }
+    try { provision(this.#host, this.#source, receivers.get(sender)) }
+    catch (e) { this.close(); throw e }
     const preflight = (root: string) => {
       check(root === this.#execution, 'EXECUTION_MISMATCH')
       const legacy = one<{user_version:number}>(this.#db, 'PRAGMA user_version')!.user_version === 2
@@ -169,6 +176,16 @@ export class SimulatedHost implements Host {
     }
     bindAuthority(this, {
       preflight,
+      prepareCustody: adapter => {
+        const actual = receivers.get(adapter)
+        if (actual && this.#receiver) check(actual === this.#receiver, 'RECEIVER_MISMATCH')
+        // A sender may wrap the public methods of the actual adapter.
+        // Keep its progress checks, but pin the underlying receiver too.
+        const receiver = this.#receiver ?? actual
+        const peer = custody(this.#host, this.#source, receiver, true)
+        check(!peer || receiver, 'CUSTODY_MISMATCH')
+        this.#receiver = receiver
+      },
       select: (store, empty) => selectOwner(this.#db, this.#location, store, this.#legacy, empty),
       paired: store => requireOwner(this.#db, this.#location, store)
     })
@@ -176,7 +193,12 @@ export class SimulatedHost implements Host {
   close() { try { this.#source.close() } finally { this.#host.close() } }
   bindExecution(storeId: string, root: string, previous: string|null, empty: boolean) {
     check(root === this.#execution, 'EXECUTION_MISMATCH')
-    return pair(this.#db, this.#location, storeId, previous, fn => this.#host.write(fn), this.#legacy, empty)
+    const owner = pair(this.#db, this.#location, storeId, previous, fn => this.#host.write(fn), this.#legacy, empty)
+    if (previous) {
+      migrate(this.#host, this.#source, receivers.get(this.#sender), this.#options.legacyCustody, owner)
+      checkSource(this.#host, this.#source)
+    }
+    return owner
   }
   approveLookup(scope: LookupScope, terms: LookupTerms) {
     const values = copy(terms)
@@ -219,6 +241,7 @@ export class SimulatedHost implements Host {
   #pause(identity: string) {
     // A failed handover also keeps a local fallback.
     this.#blocked.add(identity)
+    checkSource(this.#host, this.#source)
     this.#source.write(() => {
       scopedChange(this.#source.db, 'INSERT OR IGNORE INTO pauses VALUES(?)', identity)
       check(one(this.#source.db, 'SELECT 1 FROM pauses WHERE identity=?', identity), 'PAUSE_NOT_SAVED')
@@ -226,6 +249,7 @@ export class SimulatedHost implements Host {
     this.#blocked.delete(identity)
   }
   #clearPauses(ids: string[]) {
+    checkSource(this.#host, this.#source)
     const where = ' WHERE identity IN (' + ids.map(() => '?').join(',') + ')'
     this.#source.write(() => {
       scopedChange(this.#source.db, 'DELETE FROM pauses' + where, ...ids)
@@ -338,6 +362,8 @@ export class SimulatedHost implements Host {
   }
 
   #requireReady() {
+    const peer = custody(this.#host, this.#source, this.#receiver)
+    check(!peer || this.#receiver, 'CUSTODY_MISMATCH')
     this.#source.checked('pauses', () => {
       requireThat(!this.#blocked.size && this.#synced && !one(this.#source.db, 'SELECT 1 FROM pauses'), 'HOST_PAUSED')
     })
@@ -429,7 +455,7 @@ export class SimulatedHost implements Host {
     const sender = receivers.get(this.#sender)
     const progress = sender?.progress()
     return admission => {
-      if (admission) requireThat(!sender || this.#sender === admission.receiver, 'RECEIVER_MISMATCH')
+      if (admission) requireThat(this.#receiver && this.#receiver === receivers.get(admission.receiver), 'RECEIVER_MISMATCH')
       // No public decision wrapper can run after this sample. Preserve an
       // advanced floor even when it denies an expired command or object.
       const end = this.#decisionTime(epoch, { last: sampled })
@@ -540,6 +566,16 @@ export class SimulatedHost implements Host {
 
   synchronize() {
     this.#synced = false
+    const paired = !!one(this.#db, "SELECT 1 FROM sqlite_schema WHERE name='authority'") &&
+      one<{ledger:string}>(this.#db, 'SELECT ledger FROM authority WHERE paired=1')
+    if (!paired) {
+      // An unprovisioned observer may inspect an empty sender. It cannot
+      // take custody, authorize a decision, or acknowledge even one event.
+      check(!this.#senderEvents().length, 'CUSTODY_MISMATCH')
+      return
+    }
+    requireOwner(this.#db, this.#location, paired.ledger)
+    custody(this.#host, this.#source, this.#receiver, true)
     this.#host.progress()
     this.#evidenceVersion()
     const incoming = this.#verified(this.#senderEvents())

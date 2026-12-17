@@ -31,7 +31,7 @@ const mutations = [
 
   ['host', 'host.pending === inbox', 'true', 'commit-order', 'receipt arrives at host'],
   ['host', 'source.pending === retained', 'true', 'commit-order', 'receipt arrives at source'],
-  ['host', '!sender || this.#sender === admission.receiver', 'true', 'commit-order', 'another independent simulated receiver'],
+  ['host', 'this.#receiver && this.#receiver === receivers.get(admission.receiver)', 'true', 'commit-order', 'another independent simulated receiver'],
   ['host', '!checkedRevocations(this.#db, saved.c).some(r => r.subject === subject && (!q.lookup?.approval || r.pending))', 'true',
     'commit-order', 'DIRECT withdraw reply'],
   ['host', 'host.clock === sampled && this.#lastSample === sampled', 'true',

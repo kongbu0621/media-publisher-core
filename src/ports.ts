@@ -38,6 +38,7 @@ interface LocalAuthority {
   preflight(root: string): void
   select(store: string, empty: boolean): string
   paired(store: string): string
+  prepareCustody(adapter: object): void
 }
 const authorities = new WeakMap<Host, LocalAuthority>()
 const decisions = new WeakMap<Challenge, { host: Host; finish: Finalizer } | null>()

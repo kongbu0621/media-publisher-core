@@ -89,10 +89,12 @@ export class SimulationStore {
   readonly db: DatabaseSync
   readonly #progress: Continuity
   readonly #role: Role
+  readonly fresh: boolean
   constructor(dir: string, role: Role, schema: string, initialize: boolean) {
     this.#role = role
     const name = role + '.sqlite'
     const fresh = !existsSync(join(dir, name))
+    this.fresh = fresh
     if (fresh && initialize) {
       // A tracked role that disappeared is not a new simulator. Refuse
       // before creating any empty replacement, even on initialize:true.

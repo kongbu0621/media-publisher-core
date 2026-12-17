@@ -17,7 +17,7 @@ import type { Claim, ManualReport, Original, TargetState, TargetView } from './l
 import { requireCurrentMedia, delivery, Lifetime, objectsValid } from './execution.js'
 import type { Adapter, Delivery, Media } from './execution.js'
 import { observeBatch, receipt } from './events.js'
-import { preflight, proveStop, readBatch, type Checkpoint, type Host, type Withdrawal } from './ports.js'
+import { localAuthority, preflight, proveStop, readBatch, type Checkpoint, type Host, type Withdrawal } from './ports.js'
 import { change, check, directory, one, scopedChange, transaction } from './sqlite.js'
 
 export { createPlan, createPlan as plan, approvalFor, Refusal } from './contract.js'
@@ -83,6 +83,7 @@ export class Publisher {
   #bound() {
     this.#store.bound()
     this.#store.connect(this.#host)
+    localAuthority(this.#host)?.prepareCustody(this.#adapter)
   }
   #open() {
     requireThat(!this.#closing && !this.#deciding && !this.#syncing, 'CONTROLLER_UNAVAILABLE')

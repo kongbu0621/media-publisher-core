@@ -45,9 +45,11 @@ for (const mode of ['DIRECT', 'MANUAL']) {
       } finally { await old.close() }
 
       const legacyExecutionId = db('SELECT id FROM store_identity')[0].id
+      const tip = role => db('SELECT current FROM continuity',role)[0].current
+      const legacyCustody = {source:tip('source'),receiver:tip('receiver')}
       await cleanup[1]()
       adapter = new SimulatedPlatform(dir)
-      host = new SimulatedHost(dir, adapter, {...live,legacyExecutionId})
+      host = new SimulatedHost(dir, adapter, {...live,legacyExecutionId,legacyCustody})
       const current = new Publisher({...opts, adapter, host})
       t.after(async () => { await current.close(); host.close(); adapter.close() })
       current.recover()

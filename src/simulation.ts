@@ -1,3 +1,4 @@
+import { provisionReceiver } from "./custody.js"
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
@@ -70,6 +71,7 @@ export class SimulatedPlatform implements Adapter, Sender {
         const missing = missingIndex(this.#db)
         check(!missing, 'INVALID_RECEIVER_INDEX ' + missing)
       })
+      provisionReceiver(this.#store)
       bindReceiver(this, this.#store)
     } catch (error) {
       this.#store.close()

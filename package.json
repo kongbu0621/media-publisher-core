@@ -27,6 +27,8 @@
     "docs/AUTHORITY.md",
     "dist/authority.js",
     "dist/authority.d.ts",
+    "dist/custody.js",
+    "dist/custody.d.ts",
     "docs/DELIVERY.md",
     "docs/DATABASE.md",
     "examples/local.mjs",

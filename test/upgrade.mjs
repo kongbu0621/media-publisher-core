@@ -1,4 +1,4 @@
-// Exercise a real alpha.2 through alpha.11 database, without reproducing its schema in the test.
+// Exercise a real alpha.2 through alpha.12 database, without reproducing its schema in the test.
 // Usage: node test/upgrade.mjs /path/to/built/prior
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -18,14 +18,23 @@ const version = JSON.parse(readFileSync(join(prior,'package.json'))).version
 const legacy = version === '0.1.0-alpha.2'
 const renumbered = version === '0.1.0-alpha.4'
 const aspect = version === '0.1.0-alpha.5' || version === '0.1.0-alpha.6'
-const modern = ['0.1.0-alpha.7', '0.1.0-alpha.8', '0.1.0-alpha.9', '0.1.0-alpha.10', '0.1.0-alpha.11'].includes(version)
+const paired = version === '0.1.0-alpha.12'
+const modern = paired || ['0.1.0-alpha.7', '0.1.0-alpha.8', '0.1.0-alpha.9', '0.1.0-alpha.10', '0.1.0-alpha.11'].includes(version)
 assert.ok(legacy || version === '0.1.0-alpha.3' || renumbered || aspect || modern)
 const epoch = randomUUID()
 // The source is the isolated fixture just created by the old engine.
 // Production migration must instead use a trusted deployment inventory.
-const migration = dir => ({ legacyExecutionId: sql(dir, 'SELECT id FROM store_identity')[0].id })
+const manifests = new Map()
+function migration(dir) {
+  if (!manifests.has(dir)) {
+    const tip = role => sql(dir, 'SELECT current FROM continuity', role)[0].current
+    manifests.set(dir, { legacyExecutionId: sql(dir, 'SELECT id FROM store_identity')[0].id,
+      legacyCustody: { source:tip('source'), receiver:tip('receiver') } })
+  }
+  return manifests.get(dir)
+}
 function worker(root, dir, mode) {
-  const r = spawnSync(process.execPath, [join(root, 'test/worker.mjs'), dir, mode, epoch, ...(root === prior ? [] : [migration(dir).legacyExecutionId])], {encoding:'utf8'})
+  const r = spawnSync(process.execPath, [join(root, 'test/worker.mjs'), dir, mode, epoch, ...(root === prior ? [] : [migration(dir).legacyExecutionId, JSON.stringify(migration(dir).legacyCustody)])], {encoding:'utf8'})
   assert.ifError(r.error)
   if (root === prior) assert.equal(r.signal, 'SIGKILL', r.stderr)
   else {
@@ -40,7 +49,7 @@ for (const mode of ['received', 'before']) {
     worker(prior, directory, mode)
     const hits = () => sql(directory,'SELECT subject,op FROM hits ORDER BY seq','receiver')
     const before = hits()
-    if (modern && mode === 'before') {
+    if (modern && !paired && mode === 'before') {
       const probe = new SimulatedPlatform(directory)
       for (const options of [{}, {legacyExecutionId:'another'}]) {
         const wrong = new SimulatedHost(directory, probe, options)
@@ -52,6 +61,19 @@ for (const mode of ['received', 'before']) {
       }
       probe.close()
       console.log('unverified migration rejected', version)
+    }
+    if (paired) {
+      const verified = migration(directory)
+      const probe = new SimulatedPlatform(directory)
+      for (const role of ['absent','source','receiver']) {
+        const options = role === 'absent' ? {} : { legacyCustody: { ...verified.legacyCustody, [role]:'wrong' } }
+        const wrong = new SimulatedHost(directory, probe, options)
+        try {
+          assert.throws(() => new Publisher({directory, adapter:probe, host:wrong, media}), /LEGACY_CUSTODY_REQUIRED|CUSTODY_MISMATCH/)
+          assert.deepEqual(hits(),before)
+        } finally { wrong.close() }
+      }
+      probe.close()
     }
     assert.equal(before.length, mode === 'received' ? 2 : 1)
     if (mode === 'received') {
