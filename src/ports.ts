@@ -61,6 +61,9 @@ interface LocalAuthority {
   prepareCustody(adapter: object): void
   checkStop(item: Withdrawal, pending: boolean): void
   stops(): Withdrawal[]
+  beginSync(): void
+  checkInbox(events: Receipt[]): void
+  checkAccepted(events: Receipt[]): void
 }
 const authorities = new WeakMap<Host, LocalAuthority>()
 const decisions = new WeakMap<Challenge, { host: Host; finish: Finalizer } | null>()

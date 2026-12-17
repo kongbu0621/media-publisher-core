@@ -160,17 +160,20 @@ export class Publisher {
           throw error
         }
       }
+      local?.beginSync()
       syncResult(this.#host.synchronize())
       // No host callback during ledger writes. The commit includes every
       // dispute and proof. Only matched, durably verified events can leave.
       const pending = readBatch(this.#host.inbox(), receipt)
       for (const e of pending) check(syncResult(this.#host.verify(e)) === true, 'UNVERIFIED_INBOX')
+      local?.checkInbox(pending)
       if (!pending.length) return
       const accepted = this.#store.write(db => observeBatch(db, pending))
       if (accepted.length) this.#bound()
       if (accepted.length > 1 && this.#host.acknowledgeBatch) {
         syncResult(this.#host.acknowledgeBatch(Object.freeze(accepted)))
       } else for (const e of accepted) syncResult(this.#host.acknowledge(e))
+      if (accepted.length) local?.checkAccepted(accepted)
     } catch (error) {
       this.#store.term = undefined
       throw error

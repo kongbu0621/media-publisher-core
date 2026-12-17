@@ -106,7 +106,8 @@ async function sample(kind, n) {
       // Hold acknowledgements after durable ingestion. Redeliver the same IDs.
       host.acknowledge = () => {}
       host.acknowledgeBatch = () => {}
-      p.sync()
+      if (process.argv.includes('--baseline')) p.sync()
+      else assert.throws(() => p.sync(), /INCOMPLETE_SYNC/)
       delete host.acknowledge
       delete host.acknowledgeBatch
       assert.equal(host.inbox().length, n)
@@ -129,6 +130,11 @@ async function sample(kind, n) {
     assert.deepEqual(db('SELECT event,op,work FROM proofs').map(r => [r.event, r.op, r.work]),
       kind === 'unknown' ? [] : [[items[0].eventId, items[0].operationId, items[0].workId]])
     assert.deepEqual(db('PRAGMA foreign_key_check'), [])
+    if (kind === 'duplicate' && !process.argv.includes('--baseline')) {
+      await assert.rejects(p.run(targetId, target.version), /RECOVERY_REQUIRED/)
+      p.recover()
+      assert.deepEqual(p.target(targetId), target)
+    }
     await assert.rejects(p.run(targetId, target.version), /NOT_RUNNABLE/)
     assert.equal(adapter.hits().length, 1)
     if (!process.argv.includes('--baseline')) {

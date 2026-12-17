@@ -83,6 +83,18 @@ function pending(db: DatabaseSync) {
     return e
   })
 }
+// The public arrays may be decorated, duplicated or truncated. Compare
+// their ordered distinct originals with a separate durable read before
+// accepting even the first item. Do not sort different observations.
+function complete(store: SimulationStore, events: Receipt[], receiver = false) {
+  const rows = all<{event:string;seal:string}>(store.db, receiver
+    ? 'SELECT event,seal FROM events WHERE pending=1 ORDER BY rowid'
+    : 'SELECT event,seal FROM inbox ORDER BY rowid')
+  const distinct = uniqueReceipts(events)
+  check(rows.length === distinct.length && rows.every((row,i) =>
+    row.event === distinct[i]!.eventId && row.seal === digest(distinct[i]!)), 'INCOMPLETE_SYNC')
+  return events
+}
 function present(db: DatabaseSync, e: Receipt) {
   const row = one<{ data: string; seal: string }>(db, 'SELECT * FROM inbox WHERE event=?', e.eventId)
   return !!row && row.seal === digest(e) && digest(JSON.parse(row.data)) === row.seal
@@ -176,6 +188,15 @@ export class SimulatedHost implements Host {
     }
     bindAuthority(this, {
       preflight,
+      beginSync: () => { this.#synced = false },
+      checkInbox: events => {
+        check(this.#synced, 'INCOMPLETE_SYNC')
+        complete(this.#host,events)
+      },
+      checkAccepted: events => this.#host.snapshot(() => {
+        for (const e of events)
+          check(!one(this.#db, 'SELECT 1 FROM inbox WHERE event=?', e.eventId), 'INCOMPLETE_SYNC')
+      }),
       stops: () => this.#withdrawals(),
       checkStop: (item, pending) => this.#host.snapshot(() => {
         const c = grant(this.#db, item.command.requestId).c
@@ -382,7 +403,14 @@ export class SimulatedHost implements Host {
   #senderEvents() {
     // A port may recycle its buffers as soon as verification starts.
     // Own every value before the first callback, including for admission.
-    return readBatch(this.#sender.pending(), receipt)
+    const receiver = receivers.get(this.#sender)
+    const before = receiver?.progress()
+    const events = readBatch(this.#sender.pending(), receipt)
+    if (receiver) {
+      check(receiver.progress() === before, 'EVIDENCE_CHANGED')
+      complete(receiver,events,true)
+    }
+    return events
   }
 
   #verified(envelopes: Receipt[]) {
@@ -524,7 +552,7 @@ export class SimulatedHost implements Host {
         try {
           const snapshot = this.#evidenceVersion()
           const events = this.#verified([
-            ...this.#senderEvents(), ...pending(this.#source.db), ...readBatch(this.inbox(), receipt)
+            ...this.#senderEvents(), ...pending(this.#source.db), ...complete(this.#host,readBatch(this.inbox(), receipt))
           ])
           const pendingSubjects = new Set(events.map(key))
           const revoked = checkedRevocations(this.#db, c)
