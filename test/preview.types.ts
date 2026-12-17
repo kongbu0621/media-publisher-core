@@ -1,8 +1,9 @@
-import { plan, comparePreview, type PreviewInput, type PreviewCard } from '../dist/index.js'
+import { assertSharedCovers, plan, comparePreview, type PreviewInput, type PreviewCard } from '../dist/index.js'
 
 // Compile against the generated declarations. A runtime Array.isArray guard
 // must not erase the stream types in the public snapshot.
 declare const input: PreviewInput
+assertSharedCovers(input.targets.flatMap(t => t.cover ? [t.cover] : []))
 const previous = plan(input)
 const card: PreviewCard = comparePreview(previous, input).next.targets[0]!
 const frames: number = card.cover!.checked[0]!.frames

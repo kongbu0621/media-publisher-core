@@ -1,0 +1,107 @@
+import type { LookupRequest } from './authority.js'
+import { isProxy } from 'node:util/types'
+import { requireThat, syncResult } from './contract.js'
+import type { Command, TargetKey } from './contract.js'
+import type { Receipt } from './events.js'
+
+export type Checkpoint = 'REGISTER' | 'CLAIM' | 'PERMIT' | 'DELIVER' | 'HANDOFF' | 'DISPLAY' | 'LOOKUP'
+export function isFinalCheck(point: Checkpoint) {
+  return point === 'DELIVER' || point === 'DISPLAY' || point === 'LOOKUP'
+}
+
+export interface Challenge {
+  nonce: string
+  storeId: string
+  lookup?: LookupRequest
+  point: Checkpoint
+  command: Command
+  subjects: readonly TargetKey[]
+  /** Exclusive deadline for the already uploaded objects needed at delivery. */
+  objectsExpireAt?: number
+}
+// Private, synchronous proof. A public Reply is never a reusable permit.
+// Only the built-in authority participates in these local reservations.
+export interface Acceptance { receiver: Sender; commit: () => void }
+export type Finalizer = (admission?: Acceptance) => void
+const stops = new WeakMap<Withdrawal, string>()
+export function proveStop(item: Withdrawal, storeId: string, ack: () => void) {
+  stops.set(item, storeId)
+  try { ack() } finally { stops.delete(item) }
+}
+export function stopOwner(item: Withdrawal) {
+  const store = stops.get(item)
+  stops.delete(item)
+  requireThat(store, 'UNCONFIRMED_STOP')
+  return store
+}
+const authorities = new WeakMap<Host, (root: string) => void>()
+const decisions = new WeakMap<Challenge, { host: Host; finish: Finalizer } | null>()
+export function bindAuthority(host: Host, preflight: (root: string) => void) { authorities.set(host, preflight) }
+export function preflight(host: Host, root: string) { authorities.get(host)?.(root) }
+export function recordDecision(host: Host, q: Challenge, finish: Finalizer) {
+  decisions.set(q, decisions.has(q) ? null : { host, finish })
+}
+export function finishDecision(host: Host, q: Challenge, admission?: Acceptance) {
+  const proof = decisions.get(q)
+  decisions.delete(q)
+  if (proof === undefined && !admission && !authorities.has(host)) return
+  requireThat(proof && proof.host === host, 'UNCOORDINATED_RECEIVER')
+  proof.finish(admission)
+}
+
+export interface Reply {
+  nonce: string
+  allowed: boolean
+  now: number
+  /** Unresolved links, for correlation against the controller's own ledger. */
+  pending?: readonly Pick<Receipt, 'targetId' | 'operationId'>[]
+}
+export interface Withdrawal { command: Command; subject: TargetKey }
+
+/** Trusted local host. The callback runs synchronously under the host's
+ * serialization boundary. It must be invoked exactly once, never cached. */
+export interface Host {
+  /** Pin the ledger on first call. Require the matching reverse anchor on confirmation and reopen. */
+  bindExecution(storeId: string, root: string, previous: string|null, empty: boolean): string
+  access(requestId: string, purpose: 'READ' | 'STOP' | 'REPORT'): boolean
+  decide(challenge: Challenge, apply: (reply: Reply) => void): void
+  withdraw(command: Command, subject: TargetKey): void
+  withdrawals(): Withdrawal[]
+  confirmStop(item: Withdrawal): void
+  synchronize(): void
+  inbox(): Receipt[]
+  verify(event: Receipt): boolean
+  acknowledge(event: Receipt): void
+  /** Optional synchronous acknowledgement of this exact set after durable
+   * acceptance. Never clear the entire queue or events arriving later. */
+  acknowledgeBatch?(events: readonly Receipt[]): void
+}
+
+export interface Sender {
+  /** Synchronous local read, including after the final clock sample.
+   * Return a fresh commit identity on every change. Never run user code,
+   * switch authority, advance the clock or change the queue here. If absent
+   * the sender must guarantee a current snapshot through decision return. */
+  progress?(): string
+  pending(): Receipt[]
+  verify(event: Receipt): boolean
+  acknowledge(event: Receipt): void
+  /** Optional synchronous acknowledgement of this exact set after durable
+   * acceptance. Never clear the entire queue or events arriving later. */
+  acknowledgeBatch?(events: readonly Receipt[]): void
+}
+
+// Queue absence can authorize work. Never coerce an offline sentinel or
+// an error envelope into an empty array, or rely on a borrowed iterator.
+export function readBatch<T, U>(value: readonly T[], project: (item: T) => U): U[] {
+  const source = syncResult(value)
+  requireThat(Array.isArray(source) && !isProxy(source), 'INVALID_PORT_BATCH')
+  const snapshot: U[] = []
+  const size = source.length
+  for (let index = 0; index < size; index++) {
+    const row = Object.getOwnPropertyDescriptor(source, String(index))
+    requireThat(row && Object.hasOwn(row, 'value'), 'INVALID_PORT_BATCH')
+    snapshot.push(project(row.value as T))
+  }
+  return snapshot
+}

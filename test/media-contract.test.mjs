@@ -1,0 +1,98 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { assertSharedCovers } from '../dist/index.js'
+import { createPlan, approvalFor } from '../dist/engine.js'
+import { requireCurrentMedia } from '../dist/execution.js'
+import { input } from '../examples/local.mjs'
+import { rig } from './support.mjs'
+
+test('T02 T04 obsolete inspection cannot become a formal plan or an approval', t => {
+  const { host, adapter } = rig(t)
+  for (const edit of [
+    r => r.imageCheckVersion--, r => delete r.imageCheckVersion, r => r.imageCheckVersion++,
+    r => delete r.imageAspectChecked, r => delete r.imageDisplayVersion,
+    r => delete r.tools.binding, r => r.configDigest = 'e'.repeat(64),
+    r => r.toolchainDigest = 'f'.repeat(64), r => r.tools.ffprobe = 'replacement',
+    r => r.inspector = 'older', r => r.streamInventory[0].rotation = 90,
+  ]) {
+    const data = input()
+    edit(data.targets[0].cover.report)
+    const plan = createPlan(data)
+    assert.equal(plan.state, 'BLOCKED')
+    assert.equal(plan.targets[0].decision.actions.COVER, 'UNRESOLVED')
+    assert.equal(plan.targets[1].decision.state, 'ALLOW')
+    assert.throws(() => host.approve(plan, approvalFor('a','b', plan, 1, 200, 'user','ref')), /UNAPPROVABLE/)
+  }
+  const data = input()
+  delete data.video.report.streamInventory[0].geometryFrames
+  assert.equal(createPlan(data).state, 'BLOCKED')
+  assert.equal(adapter.hits().length, 0)
+})
+
+test('T04 write gate checks only the affected target and cannot reuse an old verdict', () => {
+  const plan = structuredClone(createPlan(input()))
+  const [a, b] = plan.targets
+  const c = {plan}
+  requireCurrentMedia(c, [a, b])
+  delete a.input.cover.report.imageCheckVersion
+  assert.throws(() => requireCurrentMedia(c, [a]), /MEDIA_RECHECK_REQUIRED/)
+  requireCurrentMedia(c, [b])
+  delete plan.video.report.streamInventory[0].geometryFrames
+  assert.throws(() => requireCurrentMedia(c, [b]), /MEDIA_RECHECK_REQUIRED/)
+})
+
+test('T04 diagnostics extend the envelope but cannot change an approved plan', t => {
+  const { host, p } = rig(t)
+  const data = input()
+  const a = createPlan(data)
+  const r = data.targets[0].cover.report
+  r.diagnostics = { decoder: 'complete', hint: '说明' }
+  const b = createPlan(data)
+  assert.equal(b.state, 'READY')
+  assert.notEqual(b.planDigest, a.planDigest)
+  const grant = approvalFor('q','ok',a,1,200,'person','basis')
+  host.approve(a, grant)
+  assert.throws(() => p.confirm('q', b, grant), /INVALID_APPROVAL/)
+  r.diagnostics.actions = ['SUBMIT']
+  assert.throws(() => createPlan(data), /UNKNOWN_FIELD/)
+  delete r.diagnostics
+  r.requires = 'future'
+  assert.throws(() => createPlan(data), /UNKNOWN_FIELD/)
+})
+
+test('T04 two current reports cannot disagree about a shared cover orientation in either order', () => {
+  for (const rotation of [90, 180, 270]) {
+    const data = input()
+    const [a,b] = data.targets
+    b.cover = structuredClone(a.cover)
+    b.cover.report.diagnostics = { comment: 'alternative' }
+    assert.equal(createPlan(data).state, 'READY')
+    assert.doesNotThrow(() => assertSharedCovers([a.cover,b.cover]))
+    const s = b.cover.report.streamInventory[0]
+    s.rotation = rotation
+    if (rotation !== 180) [s.displayWidth,s.displayHeight] = [s.height,s.width]
+    assert.equal(createPlan({...data,targets:[b]}).state, 'READY')
+    assert.throws(() => assertSharedCovers([a.cover,b.cover]), /CONFLICTING_COVER/)
+    assert.throws(() => assertSharedCovers([b.cover,a.cover]), /CONFLICTING_COVER/)
+    assert.throws(() => createPlan(data), /CONFLICTING_COVER/)
+    data.targets.reverse()
+    assert.throws(() => createPlan(data), /CONFLICTING_COVER/)
+  }
+})
+
+test('T02 T04 renumbering the only image stream cannot separate conflicting shared covers', () => {
+  for (const rotation of [0, 180]) {
+    const data = input()
+    const [a, b] = data.targets
+    b.cover = structuredClone(a.cover)
+    const { report } = b.cover
+    b.cover.primary = report.streamInventory[0].index = report.checkedStreams[0].index = 1
+    report.streamInventory[0].rotation = rotation
+    // A lone image need not be numbered zero. Its comparable reports must agree.
+    assert.equal(createPlan({ ...data, targets: [b] }).state, 'READY')
+    for (const pair of [[a,b],[b,a]]) {
+      assert.throws(() => assertSharedCovers(pair.map(t => t.cover)), /CONFLICTING_COVER/)
+      assert.throws(() => createPlan({ ...data, targets: pair }), /CONFLICTING_COVER/)
+    }
+  }
+})

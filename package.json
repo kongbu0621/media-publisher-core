@@ -1,17 +1,58 @@
 {
   "name": "@kongbu0621/media-publisher-core",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.12",
   "type": "module",
   "files": [
     "dist/index.js",
     "dist/index.d.ts",
     "dist/preview-data.js",
-    "dist/preview-data.d.ts"
+    "dist/preview-data.d.ts",
+    "dist/engine.js",
+    "dist/engine.d.ts",
+    "dist/contract.js",
+    "dist/contract.d.ts",
+    "dist/sqlite.js",
+    "dist/sqlite.d.ts",
+    "dist/ledger.js",
+    "dist/ledger.d.ts",
+    "dist/events.js",
+    "dist/events.d.ts",
+    "dist/host.js",
+    "dist/host.d.ts",
+    "dist/simulation.js",
+    "dist/simulation.d.ts",
+    "dist/execution.js",
+    "dist/execution.d.ts",
+    "docs/API.md",
+    "docs/AUTHORITY.md",
+    "dist/authority.js",
+    "dist/authority.d.ts",
+    "docs/DELIVERY.md",
+    "docs/DATABASE.md",
+    "examples/local.mjs",
+    "dist/ports.js",
+    "dist/ports.d.ts",
+    "dist/queue.js",
+    "dist/queue.d.ts",
+    "dist/state.js",
+    "dist/state.d.ts",
+    "dist/preview.js",
+    "dist/preview.d.ts",
+    "dist/decision.js",
+    "dist/decision.d.ts"
   ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./engine": {
+      "types": "./dist/engine.d.ts",
+      "import": "./dist/engine.js"
+    },
+    "./simulation": {
+      "types": "./dist/simulation.d.ts",
+      "import": "./dist/simulation.js"
     }
   },
   "types": "./dist/index.d.ts",
@@ -20,15 +61,23 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && tsc -p test/tsconfig.json && node --test test/*.test.mjs",
-    "prepack": "npm run build"
+    "test": "npm run build && tsc -p test/tsconfig.json && node --unhandled-rejections=strict --test --test-timeout=90000 test/*.test.mjs",
+    "prepack": "npm run build",
+    "test:matrix": "node test/matrix.mjs",
+    "test:mutations": "node test/mutate.mjs",
+    "test:pack": "node test/pack.mjs",
+    "test:backlog": "node test/backlog.mjs"
   },
   "devDependencies": {
     "@types/node": "24.10.1",
     "typescript": "5.9.3",
-    "@kongbu0621/media-platform-specs": "file:../media-platform-specs"
+    "@kongbu0621/media-platform-specs": "file:../media-platform-specs",
+    "@kongbu0621/async-resource-scope": "file:../async-resource-scope",
+    "@kongbu0621/media-quality-core": "file:../media-quality-core"
   },
   "peerDependencies": {
-    "@kongbu0621/media-platform-specs": "0.1.0-alpha.1"
+    "@kongbu0621/media-platform-specs": "0.1.0-alpha.6",
+    "@kongbu0621/async-resource-scope": "0.1.0",
+    "@kongbu0621/media-quality-core": "0.1.0-alpha.6"
   }
 }
