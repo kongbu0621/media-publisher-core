@@ -5,7 +5,7 @@ import { content, freeze, key, syncResult } from './contract.js'
 import type { PlannedTarget } from './contract.js'
 import { receipt, type Receipt } from './events.js'
 import { checkBorrow, receive, revision, settlement, type Adapter, type Delivery } from './execution.js'
-import { acceptDecision, bindReceiver } from './host.js'
+import { bindReceiver } from './host.js'
 import { readBatch, type Sender } from './ports.js'
 import { SimulationStore } from './queue.js'
 import { all, check, directory, isolatedChange, one, transaction } from './sqlite.js'
@@ -97,29 +97,24 @@ export class SimulatedPlatform implements Adapter, Sender {
     }, 'pending')
   }
   #hit(d: Delivery, event: string | null) {
+    check(!one(this.#db, 'SELECT 1 FROM hits WHERE op=? LIMIT 1', d.operationId), 'RECEIVER_REPLAY')
     isolatedChange(this.#db, 'INSERT INTO hits(op,id,subject,step,event,data) VALUES(?,?,?,?,?,?)',
       d.operationId, d.targetId, key(d), d.action.step, event, JSON.stringify(d))
   }
   #accept(attempt: ReturnType<typeof receive>, bytes: readonly Uint8Array[], write: () => void,
     edit?: 'pending') {
     const snapshot = attempt.snapshot(bytes)
-    const confirm = attempt.confirm
-    if (confirm) {
-      this.#store.accept(commit => confirm(q => acceptDecision(q, this.#store, commit)), write, edit)
-    } else {
-      // An independent simulation has no Publisher and no host approval.
-      this.#store.write(write, edit)
-    }
+    this.#store.accept(commit => attempt.confirm({ receiver: this, commit }), write, edit)
     return snapshot
   }
   async handoff(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
-    const attempt = receive(this, signal, 'handoff', d)
+    const attempt = receive(signal, 'handoff', d)
     d = attempt.delivery
     const snapshot = this.#accept(attempt, bytes, () => this.#hit(d, null))
     await settlement(this.#options.accepted?.(d, snapshot, signal), signal)
   }
   async perform(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
-    const attempt = receive(this, signal, 'perform', d)
+    const attempt = receive(signal, 'perform', d)
     d = attempt.delivery
     check(!syncResult(this.#options.offline?.()), 'OFFLINE')
     checkBorrow(signal)
@@ -145,7 +140,7 @@ export class SimulatedPlatform implements Adapter, Sender {
     if (lost) throw Error('RESPONSE_LOST')
   }
   async lookup(d: Delivery, signal: AbortSignal) {
-    const attempt = receive(this, signal, 'lookup', d)
+    const attempt = receive(signal, 'lookup', d)
     d = attempt.delivery
     check(!syncResult(this.#options.offline?.()), 'OFFLINE')
     // A receipt may be independently valid yet belong to another subject.

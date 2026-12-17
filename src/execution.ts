@@ -3,7 +3,7 @@ import { ResourceScope } from '@kongbu0621/async-resource-scope'
 import { digest, evaluate } from '@kongbu0621/media-platform-specs'
 import { content, currentMedia, freeze, Refusal, requireThat, settlement as nativeSettlement, syncResult } from './contract.js'
 import type { Action, Command, FileRef, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
-import { readBatch, type Challenge } from './ports.js'
+import { readBatch, type Acceptance } from './ports.js'
 import type { Claim, Original } from './ledger.js'
 
 // Each borrowed signal identifies one controller. A wait is visible only
@@ -12,11 +12,11 @@ import type { Claim, Original } from './ledger.js'
 type CloseWaits = Set<{ target: CloseWaits }>
 const controllers = new WeakMap<object, CloseWaits>()
 type Port = 'perform' | 'handoff' | 'lookup'
-type Confirm = (accept: (challenge: Challenge) => void) => void
+type Confirm = (accept: Acceptance) => void
 interface Dispatch {
   port: Port
   delivery: Delivery
-  active: Map<string, AbortSignal>
+  active: Set<string>
   hashes: readonly string[]
   taken: boolean
   confirm: Confirm
@@ -25,7 +25,7 @@ type Borrower = { readonly owner: CloseWaits; stopped: boolean; check?: () => vo
 // Forwarders may copy the delivery. Keep only live operations of this
 // adapter, without turning an earlier submission into a permanent block
 // on a later authorized lookup of that operation.
-const signals = new WeakMap<Adapter, Map<string, AbortSignal>>()
+const activeOperations = new WeakMap<Adapter, Set<string>>()
 const borrowers = new WeakMap<AbortSignal, Borrower>()
 
 // Admission stops before the phase scheduler can dispatch an interrupt.
@@ -37,27 +37,22 @@ export function checkBorrow(signal: AbortSignal) {
 }
 
 // Reserve before the first simulation hook, including a recursively
-// forwarded call. An independent simulator invocation has no controller.
+// forwarded call. Never interpret a missing loan as independent approval.
 // Once reserved, even an offline or denied attempt cannot borrow it again.
-export function receive(adapter: Adapter, signal: AbortSignal, port: Port, input: Delivery) {
+export function receive(signal: AbortSignal, port: Port, input: Delivery) {
   checkBorrow(signal)
-  const owner = signals.get(adapter)?.get(input.operationId)
-  requireThat(!owner || owner === signal, 'DELIVERY_MISMATCH')
-  const borrower = borrowers.get(signal)
-  const call = borrower?.dispatch
-  if (borrower) {
-    requireThat(call && !call.taken, 'RECEIVER_REPLAY')
-    call.taken = true
-    requireThat(call.port === port && (input === call.delivery || digest(input) === digest(call.delivery)),
-      'DELIVERY_MISMATCH')
-  }
+  const call = borrowers.get(signal)?.dispatch
+  requireThat(call, 'DELIVERY_MISMATCH')
+  requireThat(!call.taken, 'RECEIVER_REPLAY')
+  call.taken = true
+  requireThat(call.port === port && (input === call.delivery || digest(input) === digest(call.delivery)),
+    'DELIVERY_MISMATCH')
   return {
     // Use the frozen original even when a wrapper provided an equal copy.
-    delivery: call?.delivery ?? input,
-    confirm: call?.confirm,
+    delivery: call.delivery,
+    confirm: call.confirm,
     snapshot(bytes: readonly Uint8Array[] = []) {
       checkBorrow(signal)
-      if (!call) return bytes
       // The receiver owns this snapshot. A last clock or identity callback
       // can still change the adapter buffer while we revalidate authority.
       const snapshot = readBatch(bytes, part => {
@@ -178,12 +173,12 @@ export class Lifetime {
   binding = ''
   readonly #hashes: string[] = []
   dispatch(adapter: Adapter, port: Port, delivery: Delivery, check: () => void, confirm: Confirm) {
-    const active = signals.get(adapter) ?? new Map<string, AbortSignal>()
+    const active = activeOperations.get(adapter) ?? new Set<string>()
     requireThat(!active.has(delivery.operationId), 'ALREADY_ACTIVE')
     this.#borrower.check = check
     this.#borrower.dispatch = { port, delivery, active, hashes: this.#hashes, taken: false, confirm }
-    active.set(delivery.operationId, this.signal)
-    signals.set(adapter, active)
+    active.add(delivery.operationId)
+    activeOperations.set(adapter, active)
   }
   get dispatched() { return this.#borrower.check !== undefined }
   operationId: string | null = null

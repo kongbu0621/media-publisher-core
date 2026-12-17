@@ -228,3 +228,7 @@ node --test test/{grant-batch,controller-wait,object-order,receiver-lookup,media
 运行 `node --test test/commit-order.test.mjs`。独立子进程使用公开宿主接口提交撤权或撤回。测试进程只在同步边界安排时序，按已提交的接收流水、已排队原件及宿主待办判断结果。提交前一刻的注入必须看到当前事务中待提交的流水或重排标记，避免把只读事务的 COMMIT 当作接收。强杀实验在独立临时目录进行，仅终止测试子进程。
 
 跨版对照可把这份测试和同目录的 `commit-peer.mjs`、`commit-worker.mjs` 复制到独立的 alpha.9 构建副本的 test 目录运行。换版恢复另用 `node test/upgrade.mjs <已构建的旧引擎目录>`，支持 alpha.2 至 alpha.9。
+
+### alpha.11 终审返回后复验
+
+运行 `node --test test/commit-live.test.mjs test/commit-order.test.mjs`。把前一份测试原样放到已构建的 alpha.10 副本的 test 目录，单独运行以对照。只统计断言失败，另核实无取消、跳过及加载失败。换版恢复使用 `node test/upgrade.mjs <已构建的旧引擎目录>`，支持 alpha.2 至 alpha.10。

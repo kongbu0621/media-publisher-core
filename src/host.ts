@@ -4,29 +4,18 @@ import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
 import { command, freeze, grantRefused, hash, id, integer, key, Refusal, requireThat, syncResult, verifyCommand } from './contract.js'
-import type { Approval, Command, Plan, TargetKey } from './contract.js'
+import type { Approval, Command, Plan, PlannedTarget, TargetKey } from './contract.js'
 import { checkWindow } from './execution.js'
 import { receipt, uniqueReceipts, type Receipt } from './events.js'
 import { all, check, directory, isolatedChange, one, scopedChange } from './sqlite.js'
 import { SimulationStore } from './queue.js'
-import { isFinalCheck, readBatch, type Host, type Challenge, type Reply, type Sender, type Withdrawal } from './ports.js'
+import { bindAuthority, isFinalCheck, readBatch, recordDecision, type Finalizer, type Host, type Challenge, type Reply, type Sender, type Withdrawal } from './ports.js'
 
 // Only the built-in simulator can additionally check the underlying
 // SQLite commits without re-entering a sender port after the last sample.
 const receivers = new WeakMap<Sender, SimulationStore>()
 export function bindReceiver(sender: Sender, store: SimulationStore) {
   receivers.set(sender, store)
-}
-
-// Local proof of a completed, exact challenge. No capability is sent
-// through the public Reply or made available for a later adapter call.
-type Acceptance = (receiver: SimulationStore, commit: () => void) => void
-const decisions = new WeakMap<Challenge, Acceptance | null>()
-export function acceptDecision(q: Challenge, receiver: SimulationStore, commit: () => void) {
-  const accept = decisions.get(q)
-  decisions.delete(q)
-  requireThat(accept, 'UNCOORDINATED_RECEIVER')
-  accept(receiver, commit)
 }
 
 const queue = `CREATE TABLE inbox(event TEXT PRIMARY KEY, data TEXT NOT NULL, seal TEXT NOT NULL) STRICT`
@@ -159,6 +148,7 @@ export class SimulatedHost implements Host {
     this.#host = new SimulationStore(dir, 'host', schema, options.initialize === true)
     try { this.#source = new SimulationStore(dir, 'source', source, options.initialize === true) }
     catch (e) { this.#host.close(); throw e }
+    bindAuthority(this)
   }
   close() { try { this.#source.close() } finally { this.#host.close() } }
   access(_requestId: string, _purpose: 'READ' | 'STOP' | 'REPORT') { return true }
@@ -364,14 +354,43 @@ export class SimulatedHost implements Host {
     check(one(this.#db, 'SELECT 1 FROM clock WHERE last=?', now))
   }
 
-  #acceptance(c: Command, epoch: string, subject: string, sampled: number,
-    inbox: string, retained: string): Acceptance {
-    // The receiver already owns its writer. Host.decide may have released
-    // the grant writer to persist its clock. Order against revocations
-    // committed in that interval, including unacknowledged withdrawals.
-    return (receiver, commit) => {
-      const sender = receivers.get(this.#sender)
-      requireThat(!sender || sender === receiver, 'RECEIVER_MISMATCH')
+  #window(q: Challenge, c: Command, target: PlannedTarget, end: number) {
+    checkWindow(c, [target], end, q.point === 'LOOKUP')
+    if (q.objectsExpireAt !== undefined) {
+      integer(q.objectsExpireAt)
+      requireThat(end < q.objectsExpireAt, 'EXPIRED_OBJECT')
+    }
+  }
+
+  #acceptance(q: Challenge, c: Command, target: PlannedTarget, epoch: string, sampled: number,
+    inbox: string, retained: string): Finalizer {
+    const subject = key(target)
+    const sender = receivers.get(this.#sender)
+    const progress = sender?.progress()
+    return admission => {
+      if (admission) requireThat(!sender || this.#sender === admission.receiver, 'RECEIVER_MISMATCH')
+      // No public decision wrapper can run after this sample. Preserve an
+      // advanced floor even when it denies an expired command or object.
+      const end = this.#decisionTime(epoch, { last: sampled })
+      if (end > sampled) {
+        const failures: unknown[] = []
+        try { this.#window(q, c, target, end) }
+        catch (error) { failures.push(error) }
+        try {
+          this.#host.decision(() => this.#lastSample, () => {
+            const saved = one<{ last: number }>(this.#db, 'SELECT last FROM clock')
+            requireThat(saved && saved.last >= sampled && saved.last <= end, 'CLOCK_CHANGED')
+            if (saved.last !== sampled) failures.push(new Refusal('CLOCK_CHANGED'))
+            this.#saveTime(saved.last)
+          })
+        } catch (error) { failures.push(error) }
+        if (failures.length > 1) throw new AggregateError(failures, 'DECISION_FAILED')
+        if (failures.length) throw failures[0]
+        sampled = end
+      }
+      // Dispatch has no receiver writer yet. At reception that writer
+      // already protects this snapshot through the only business commit.
+      requireThat(sender?.progress() === progress, 'EVIDENCE_CHANGED')
       this.#host.reserve(host => this.#source.reserve(source => {
         const saved = grant(this.#db, c.requestId)
         requireThat(saved.c.payloadDigest === c.payloadDigest && saved.epoch === epoch, 'HOST_CHANGED')
@@ -381,7 +400,7 @@ export class SimulatedHost implements Host {
         // may have completed a withdrawal without changing either queue.
         requireThat(host.pending === inbox && source.pending === retained, 'EVIDENCE_CHANGED')
         requireThat(host.clock === sampled && this.#lastSample === sampled, 'CLOCK_CHANGED')
-        commit()
+        admission?.commit()
       }))
     }
   }
@@ -391,7 +410,7 @@ export class SimulatedHost implements Host {
     // must not roll back the host clock and resurrect the same approval.
     const failures: unknown[] = []
     let local: string | undefined
-    let accept: Acceptance | undefined
+    let accept: Finalizer | undefined
     try {
       this.#host.decision(() => this.#lastSample, () => {
         const { c, epoch } = grant(this.#db, q.command.requestId)
@@ -437,12 +456,8 @@ export class SimulatedHost implements Host {
             requireThat(target, 'WRONG_SUBJECT')
             const inbox = this.#host.pendingSeal(), retained = this.#source.pendingSeal()
             const end = this.#decisionTime(epoch, saved)
-            checkWindow(c, [target], end, q.point === 'LOOKUP')
-            if (q.objectsExpireAt !== undefined) {
-              integer(q.objectsExpireAt)
-              requireThat(end < q.objectsExpireAt, 'EXPIRED_OBJECT')
-            }
-            accept = this.#acceptance(c, epoch, selected, end, inbox, retained)
+            this.#window(q, c, target, end)
+            accept = this.#acceptance(q, c, target, epoch, end, inbox, retained)
           }
         } catch (error) { failures.push(error) }
         // Persist the newest valid sample even on refusal. SQLite write
@@ -458,7 +473,7 @@ export class SimulatedHost implements Host {
     this.#requireReady()
     // A second authority cannot replace the original decision by
     // reusing its challenge, even if a wrapper ignores its reply.
-    if (accept) decisions.set(q, decisions.has(q) ? null : accept)
+    if (accept) recordDecision(this, q, accept)
   }
 
   synchronize() {

@@ -2,14 +2,14 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { copy, freeze, integer, requireThat, syncResult, type Command, type PlannedTarget } from './contract.js'
 import { checkAdapter, checkWindow, requireCurrentMedia, type Adapter } from './execution.js'
-import { isFinalCheck, type Challenge, type Checkpoint, type Host } from './ports.js'
+import { finishDecision, isFinalCheck, type Acceptance, type Checkpoint, type Host } from './ports.js'
 import { checkPending, type Ledger, type TargetState } from './ledger.js'
 
 export interface DecisionOptions<T> {
   committed?: (result: T) => void
   // Only the receiver supplies this synchronous continuation. Run it
   // after checking the complete host response, never inside apply().
-  accept?: (challenge: Challenge) => void
+  accept?: Acceptance
   objects?: TargetState['objects']
 }
 
@@ -57,11 +57,17 @@ export function decide<T>(host: Host, store: Ledger, adapter: Adapter, term: str
       if (final) attest()
       complete = true
     })
+    open = false
     syncResult(returned, 'NO_REPLY')
     requireThat(replies <= 1, 'INVALID_REPLY')
     requireThat(returned === undefined && complete, 'NO_REPLY')
-    store.ready(term)
-    options.accept?.(challenge)
+    // Returning from apply is not returning from the authority. A wrapper
+    // may change identity or revoke permission before dispatch or receipt.
+    if (final) {
+      attest()
+      store.ready(term)
+      finishDecision(host, challenge, options.accept)
+    } else store.ready(term)
   } finally { open = false }
   return result!
 }

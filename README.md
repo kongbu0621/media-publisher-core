@@ -1,6 +1,6 @@
 # media-publisher-core
 
-**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.10**
+**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.11**
 
 把审阅过的计划拆成独立目标，在本机 SQLite 保存每次提交、撤销、平台回执和恢复依据。重启后能区分已发布、仍在审核、已停止后续步骤和结果未知。内置适配器只模拟本机接收，不连接真实平台。
 
@@ -17,6 +17,10 @@
 本机模拟接收端、来源和宿主把待办清单的摘要写入各自的提交标识。来源另存撤权暂停清单的摘要。若待办缺失或错位，`QUEUE_MISMATCH` 会阻止放行。先保留现场并核对原件，再执行恢复。详见[交接故障测试](test/queues.test.mjs)。
 
 引擎还会核对每条原始回执。即使最新查询省略了作品号，先前或迟到的作品关联仍会阻止错误接续。原件缺失或与绑定记录不符时，保留待办，先修复存储再恢复。详见[回执完整性测试](test/evidence.test.mjs)。
+
+## alpha.11 宿主返回后的复核
+
+派发前和接收前分别核实原宿主、当前账号、适配器版本、监督代次和时间窗口。派发失败时不交出材料，接收失败时不写新流水。模拟器的主动操作只接受 Publisher 本次派发的原信号。已有回执仍可用 `emit` 或 `emitBatch` 交接。见[接口变化](docs/API.md)和[跨版对照](docs/ACCEPTANCE.md)。
 
 ## alpha.10 撤回与接收的先后
 
@@ -55,7 +59,7 @@ npm pack
 独立使用时在四个已构建仓库分别运行 `npm pack`，将产出的四个包放在消费项目目录，执行以下命令。三个运行时 peer 均用准确版本，示例无需账号。
 
 ```sh
-npm install ./kongbu0621-media-quality-core-0.1.0-alpha.6.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.6.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.10.tgz
+npm install ./kongbu0621-media-quality-core-0.1.0-alpha.6.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.6.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.11.tgz
 node node_modules/@kongbu0621/media-publisher-core/examples/local.mjs
 ```
 

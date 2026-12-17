@@ -16,6 +16,24 @@ export interface Challenge {
   /** Exclusive deadline for the already uploaded objects needed at delivery. */
   objectsExpireAt?: number
 }
+// Private, synchronous proof. A public Reply is never a reusable permit.
+// Only the built-in authority participates in these local reservations.
+export interface Acceptance { receiver: Sender; commit: () => void }
+export type Finalizer = (admission?: Acceptance) => void
+const authorities = new WeakSet<Host>()
+const decisions = new WeakMap<Challenge, { host: Host; finish: Finalizer } | null>()
+export function bindAuthority(host: Host) { authorities.add(host) }
+export function recordDecision(host: Host, q: Challenge, finish: Finalizer) {
+  decisions.set(q, decisions.has(q) ? null : { host, finish })
+}
+export function finishDecision(host: Host, q: Challenge, admission?: Acceptance) {
+  const proof = decisions.get(q)
+  decisions.delete(q)
+  if (proof === undefined && !admission && !authorities.has(host)) return
+  requireThat(proof && proof.host === host, 'UNCOORDINATED_RECEIVER')
+  proof.finish(admission)
+}
+
 export interface Reply {
   nonce: string
   allowed: boolean

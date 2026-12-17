@@ -1,4 +1,4 @@
-// Exercise a real alpha.2 through alpha.9 database, without reproducing its schema in the test.
+// Exercise a real alpha.2 through alpha.10 database, without reproducing its schema in the test.
 // Usage: node test/upgrade.mjs /path/to/built/prior
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -18,7 +18,7 @@ const version = JSON.parse(readFileSync(join(prior,'package.json'))).version
 const legacy = version === '0.1.0-alpha.2'
 const renumbered = version === '0.1.0-alpha.4'
 const aspect = version === '0.1.0-alpha.5' || version === '0.1.0-alpha.6'
-const modern = ['0.1.0-alpha.7', '0.1.0-alpha.8', '0.1.0-alpha.9'].includes(version)
+const modern = ['0.1.0-alpha.7', '0.1.0-alpha.8', '0.1.0-alpha.9', '0.1.0-alpha.10'].includes(version)
 assert.ok(legacy || version === '0.1.0-alpha.3' || renumbered || aspect || modern)
 const epoch = randomUUID()
 function worker(root, dir, mode) {
@@ -151,7 +151,7 @@ if (!legacy && !modern) {
 // alpha.7 could persist a result supplied by the simulation hook for an
 // unrelated operation. Exercise actual old writers at all three boundaries.
 // The new reader must preserve the only pending copy and refuse a false proof.
-if (modern && version !== '0.1.0-alpha.9') {
+if (version === '0.1.0-alpha.7' || version === '0.1.0-alpha.8') {
   const { rig, event } = await import(pathToFileURL(join(prior, 'test/support.mjs')))
   const repeated = version === '0.1.0-alpha.8'
   for (const owner of ['receiver', 'source', 'host']) {
