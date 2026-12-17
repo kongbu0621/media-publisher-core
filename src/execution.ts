@@ -3,7 +3,7 @@ import { ResourceScope } from '@kongbu0621/async-resource-scope'
 import { digest, evaluate } from '@kongbu0621/media-platform-specs'
 import { content, currentMedia, freeze, Refusal, requireThat, settlement as nativeSettlement, syncResult } from './contract.js'
 import type { Action, Command, FileRef, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
-import { readBatch } from './ports.js'
+import { readBatch, type Challenge } from './ports.js'
 import type { Claim, Original } from './ledger.js'
 
 // Each borrowed signal identifies one controller. A wait is visible only
@@ -12,13 +12,14 @@ import type { Claim, Original } from './ledger.js'
 type CloseWaits = Set<{ target: CloseWaits }>
 const controllers = new WeakMap<object, CloseWaits>()
 type Port = 'perform' | 'handoff' | 'lookup'
+type Confirm = (accept: (challenge: Challenge) => void) => void
 interface Dispatch {
   port: Port
   delivery: Delivery
   active: Map<string, AbortSignal>
   hashes: readonly string[]
   taken: boolean
-  confirm: () => void
+  confirm: Confirm
 }
 type Borrower = { readonly owner: CloseWaits; stopped: boolean; check?: () => void; dispatch?: Dispatch }
 // Forwarders may copy the delivery. Keep only live operations of this
@@ -53,7 +54,8 @@ export function receive(adapter: Adapter, signal: AbortSignal, port: Port, input
   return {
     // Use the frozen original even when a wrapper provided an equal copy.
     delivery: call?.delivery ?? input,
-    accept(bytes: readonly Uint8Array[] = []) {
+    confirm: call?.confirm,
+    snapshot(bytes: readonly Uint8Array[] = []) {
       checkBorrow(signal)
       if (!call) return bytes
       // The receiver owns this snapshot. A last clock or identity callback
@@ -66,7 +68,6 @@ export function receive(adapter: Adapter, signal: AbortSignal, port: Port, input
         snapshot.every((part, i) => createHash('sha256').update(part).digest('hex') === call.hashes[i]), 'MEDIA_CHANGED')
       // Reading a borrowed array can itself synchronously start shutdown.
       checkBorrow(signal)
-      call.confirm()
       return snapshot
     }
   }
@@ -176,7 +177,7 @@ export class Lifetime {
   // Its original command and subject remain the unit of withdrawal.
   binding = ''
   readonly #hashes: string[] = []
-  dispatch(adapter: Adapter, port: Port, delivery: Delivery, check: () => void, confirm: () => void) {
+  dispatch(adapter: Adapter, port: Port, delivery: Delivery, check: () => void, confirm: Confirm) {
     const active = signals.get(adapter) ?? new Map<string, AbortSignal>()
     requireThat(!active.has(delivery.operationId), 'ALREADY_ACTIVE')
     this.#borrower.check = check

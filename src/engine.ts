@@ -370,8 +370,9 @@ export class Publisher {
       const options = lookup ? {} : { objects: t.objects }
       // Only replay the terminal read. Never repeat registration, claim,
       // permit, handoff intent or the adapter call itself.
-      const validate = () => this.#guardDecision(() =>
-        decide(this.#host, this.#store, this.#adapter, term, point, c, [target], verify, options))
+      const validate = (accept?: DecisionOptions<Delivery>['accept']) => this.#guardDecision(() =>
+        decide(this.#host, this.#store, this.#adapter, term, point, c, [target], verify,
+          accept ? { ...options, accept } : options))
       this.#open()
       const d = validate()
       life.dispatch(this.#adapter, lookup ? 'lookup' : manual ? 'handoff' : 'perform', d, () => {

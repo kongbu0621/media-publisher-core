@@ -222,3 +222,9 @@ node --test test/{grant-batch,controller-wait,object-order,receiver-lookup,media
 ### alpha.9 接收边界复验
 
 分别运行 `node --test test/receiver-final.test.mjs test/receiver-once.test.mjs` 及 `node test/upgrade.mjs <已构建的旧引擎目录>`。前者对照接收前后可见的授权、原动作、字节和数据库记录。后者支持 alpha.2 至 alpha.8 的真实旧进程。alpha.8 还会把同一调用实际交付两次，在接收端、来源、宿主分别保留旧待办，再用新版重启两次检查原件和证明。
+
+### alpha.10 并发和中断复验
+
+运行 `node --test test/commit-order.test.mjs`。独立子进程使用公开宿主接口提交撤权或撤回。测试进程只在同步边界安排时序，按已提交的接收流水、已排队原件及宿主待办判断结果。提交前一刻的注入必须看到当前事务中待提交的流水或重排标记，避免把只读事务的 COMMIT 当作接收。强杀实验在独立临时目录进行，仅终止测试子进程。
+
+跨版对照可把这份测试和同目录的 `commit-peer.mjs`、`commit-worker.mjs` 复制到独立的 alpha.9 构建副本的 test 目录运行。换版恢复另用 `node test/upgrade.mjs <已构建的旧引擎目录>`，支持 alpha.2 至 alpha.9。

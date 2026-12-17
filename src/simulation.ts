@@ -5,7 +5,7 @@ import { content, freeze, key, syncResult } from './contract.js'
 import type { PlannedTarget } from './contract.js'
 import { receipt, type Receipt } from './events.js'
 import { checkBorrow, receive, revision, settlement, type Adapter, type Delivery } from './execution.js'
-import { bindReceiver } from './host.js'
+import { acceptDecision, bindReceiver } from './host.js'
 import { readBatch, type Sender } from './ports.js'
 import { SimulationStore } from './queue.js'
 import { all, check, directory, isolatedChange, one, transaction } from './sqlite.js'
@@ -100,11 +100,22 @@ export class SimulatedPlatform implements Adapter, Sender {
     isolatedChange(this.#db, 'INSERT INTO hits(op,id,subject,step,event,data) VALUES(?,?,?,?,?,?)',
       d.operationId, d.targetId, key(d), d.action.step, event, JSON.stringify(d))
   }
+  #accept(attempt: ReturnType<typeof receive>, bytes: readonly Uint8Array[], write: () => void,
+    edit?: 'pending') {
+    const snapshot = attempt.snapshot(bytes)
+    const confirm = attempt.confirm
+    if (confirm) {
+      this.#store.accept(commit => confirm(q => acceptDecision(q, this.#store, commit)), write, edit)
+    } else {
+      // An independent simulation has no Publisher and no host approval.
+      this.#store.write(write, edit)
+    }
+    return snapshot
+  }
   async handoff(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
     const attempt = receive(this, signal, 'handoff', d)
     d = attempt.delivery
-    const snapshot = attempt.accept(bytes)
-    this.#store.write(() => this.#hit(d, null))
+    const snapshot = this.#accept(attempt, bytes, () => this.#hit(d, null))
     await settlement(this.#options.accepted?.(d, snapshot, signal), signal)
   }
   async perform(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
@@ -126,8 +137,7 @@ export class SimulatedPlatform implements Adapter, Sender {
     checkBorrow(signal)
     check(matches(d, e), 'RESULT_MISMATCH')
     const lost = syncResult(this.#options.lost?.(d)) === true
-    const snapshot = attempt.accept(bytes)
-    this.#store.write(() => {
+    const snapshot = this.#accept(attempt, bytes, () => {
       this.#hit(d, e.eventId)
       this.#record(e, !lost)
     }, 'pending')
@@ -138,11 +148,10 @@ export class SimulatedPlatform implements Adapter, Sender {
     const attempt = receive(this, signal, 'lookup', d)
     d = attempt.delivery
     check(!syncResult(this.#options.offline?.()), 'OFFLINE')
-    attempt.accept()
     // A receipt may be independently valid yet belong to another subject.
     // Follow the original hit and check the full correlation before making
     // anything pending, under the same writer as the queue seal.
-    this.#store.write(() => {
+    this.#accept(attempt, [], () => {
       const hits = all<{ id: string; subject: string; step: string; event: string | null; data: string }>(this.#db,
         'SELECT id,subject,step,event,data FROM hits WHERE op=? LIMIT 2', d.operationId)
       const [hit] = hits

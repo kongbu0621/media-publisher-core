@@ -2,11 +2,14 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { copy, freeze, integer, requireThat, syncResult, type Command, type PlannedTarget } from './contract.js'
 import { checkAdapter, checkWindow, requireCurrentMedia, type Adapter } from './execution.js'
-import { isFinalCheck, type Checkpoint, type Host } from './ports.js'
+import { isFinalCheck, type Challenge, type Checkpoint, type Host } from './ports.js'
 import { checkPending, type Ledger, type TargetState } from './ledger.js'
 
 export interface DecisionOptions<T> {
   committed?: (result: T) => void
+  // Only the receiver supplies this synchronous continuation. Run it
+  // after checking the complete host response, never inside apply().
+  accept?: (challenge: Challenge) => void
   objects?: TargetState['objects']
 }
 
@@ -31,7 +34,8 @@ export function decide<T>(host: Host, store: Ledger, adapter: Adapter, term: str
     const deadlines = objects?.length
       ? { objectsExpireAt: objects.reduce((end, o) => Math.min(end, o.expiresAt), Number.MAX_SAFE_INTEGER) }
       : {}
-    const returned: unknown = host.decide(freeze({ nonce, point, command: c, subjects, ...deadlines }), reply => {
+    const challenge = freeze({ nonce, point, command: c, subjects, ...deadlines })
+    const returned: unknown = host.decide(challenge, reply => {
       requireThat(open && ++replies === 1, 'INVALID_REPLY')
       requireThat(reply?.nonce === nonce && reply.allowed === true, 'DENIED')
       const now = reply.now
@@ -57,6 +61,7 @@ export function decide<T>(host: Host, store: Ledger, adapter: Adapter, term: str
     requireThat(replies <= 1, 'INVALID_REPLY')
     requireThat(returned === undefined && complete, 'NO_REPLY')
     store.ready(term)
+    options.accept?.(challenge)
   } finally { open = false }
   return result!
 }

@@ -1,6 +1,6 @@
 {
   "name": "@kongbu0621/media-publisher-core",
-  "version": "0.1.0-alpha.9",
+  "version": "0.1.0-alpha.10",
   "type": "module",
   "files": [
     "dist/index.js",
@@ -24,6 +24,7 @@
     "dist/execution.js",
     "dist/execution.d.ts",
     "docs/API.md",
+    "docs/DELIVERY.md",
     "docs/DATABASE.md",
     "examples/local.mjs",
     "dist/ports.js",

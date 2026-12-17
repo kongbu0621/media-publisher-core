@@ -18,6 +18,17 @@ export function bindReceiver(sender: Sender, store: SimulationStore) {
   receivers.set(sender, store)
 }
 
+// Local proof of a completed, exact challenge. No capability is sent
+// through the public Reply or made available for a later adapter call.
+type Acceptance = (receiver: SimulationStore, commit: () => void) => void
+const decisions = new WeakMap<Challenge, Acceptance | null>()
+export function acceptDecision(q: Challenge, receiver: SimulationStore, commit: () => void) {
+  const accept = decisions.get(q)
+  decisions.delete(q)
+  requireThat(accept, 'UNCOORDINATED_RECEIVER')
+  accept(receiver, commit)
+}
+
 const queue = `CREATE TABLE inbox(event TEXT PRIMARY KEY, data TEXT NOT NULL, seal TEXT NOT NULL) STRICT`
 const source = queue + '; CREATE TABLE pauses(identity TEXT PRIMARY KEY) STRICT'
 const schema = queue + `;
@@ -353,11 +364,34 @@ export class SimulatedHost implements Host {
     check(one(this.#db, 'SELECT 1 FROM clock WHERE last=?', now))
   }
 
+  #acceptance(c: Command, epoch: string, subject: string, sampled: number,
+    inbox: string, retained: string): Acceptance {
+    // The receiver already owns its writer. Host.decide may have released
+    // the grant writer to persist its clock. Order against revocations
+    // committed in that interval, including unacknowledged withdrawals.
+    return (receiver, commit) => {
+      const sender = receivers.get(this.#sender)
+      requireThat(!sender || sender === receiver, 'RECEIVER_MISMATCH')
+      this.#host.reserve(host => this.#source.reserve(source => {
+        const saved = grant(this.#db, c.requestId)
+        requireThat(saved.c.payloadDigest === c.payloadDigest && saved.epoch === epoch, 'HOST_CHANGED')
+        requireThat(!checkedRevocations(this.#db, saved.c).some(r => r.subject === subject), 'REVOKED')
+        this.#requireReady()
+        // Compare the pending sets, not the whole store stamps. A sibling
+        // may have completed a withdrawal without changing either queue.
+        requireThat(host.pending === inbox && source.pending === retained, 'EVIDENCE_CHANGED')
+        requireThat(host.clock === sampled && this.#lastSample === sampled, 'CLOCK_CHANGED')
+        commit()
+      }))
+    }
+  }
+
   decide(q: Challenge, apply: (reply: Reply) => void) {
     // An expired decision still advances the high-water mark. A refusal
     // must not roll back the host clock and resurrect the same approval.
     const failures: unknown[] = []
     let local: string | undefined
+    let accept: Acceptance | undefined
     try {
       this.#host.decision(() => this.#lastSample, () => {
         const { c, epoch } = grant(this.#db, q.command.requestId)
@@ -401,12 +435,14 @@ export class SimulatedHost implements Host {
             const selected = key(subject)
             const target = c.plan.targets.find(t => key(t) === selected)
             requireThat(target, 'WRONG_SUBJECT')
+            const inbox = this.#host.pendingSeal(), retained = this.#source.pendingSeal()
             const end = this.#decisionTime(epoch, saved)
             checkWindow(c, [target], end, q.point === 'LOOKUP')
             if (q.objectsExpireAt !== undefined) {
               integer(q.objectsExpireAt)
               requireThat(end < q.objectsExpireAt, 'EXPIRED_OBJECT')
             }
+            accept = this.#acceptance(c, epoch, selected, end, inbox, retained)
           }
         } catch (error) { failures.push(error) }
         // Persist the newest valid sample even on refusal. SQLite write
@@ -420,6 +456,9 @@ export class SimulatedHost implements Host {
     if (failures.length) throw failures[0]
     requireThat(this.#localVersion() === local, 'EVIDENCE_CHANGED')
     this.#requireReady()
+    // A second authority cannot replace the original decision by
+    // reusing its challenge, even if a wrapper ignores its reply.
+    if (accept) decisions.set(q, decisions.has(q) ? null : accept)
   }
 
   synchronize() {

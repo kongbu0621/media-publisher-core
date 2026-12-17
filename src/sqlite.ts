@@ -35,13 +35,24 @@ export function isolatedChange(db: DatabaseSync, sql: string, ...params: SQLInpu
   check(scopedChange(db, sql, ...params) === 1, 'WRITE_NOT_CONFIRMED')
 }
 
-export function transaction<T>(db: DatabaseSync, body: () => T, read = false): T {
+// A protected writer takes its own lock first. The other reservations
+// must cover COMMIT itself, not just the SQL statements inside the body.
+export type Protection = (commit: () => void) => void
+
+export function transaction<T>(db: DatabaseSync, body: () => T, read = false, protect?: Protection): T {
   db.exec(read ? 'BEGIN' : 'BEGIN IMMEDIATE')
   try {
-    const result = body()
-    check(!(result instanceof Promise), 'ASYNC_TRANSACTION')
-    db.exec('COMMIT')
-    return result
+    let result: T
+    const commit = () => {
+      check(db.isTransaction, 'TRANSACTION_LOST')
+      result = body()
+      check(!(result instanceof Promise), 'ASYNC_TRANSACTION')
+      db.exec('COMMIT')
+    }
+    if (protect) protect(commit)
+    else commit()
+    check(!db.isTransaction, 'COMMIT_REQUIRED')
+    return result!
   } catch (error) {
     // SQLITE_FULL and RAISE(ROLLBACK) can have already aborted the transaction.
     if (db.isTransaction) {
@@ -134,7 +145,12 @@ export class Continuity {
     // witness fails. Inspect the queue in that same SQLite snapshot.
     return transaction(db, () => read(this.#align(db)), true)
   }
-  write<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T, prepare?: (previous: string) => StampEdit): T {
+  reserved(db: DatabaseSync) {
+    check(db.isTransaction, 'RESERVATION_REQUIRED')
+    return this.#align(db)
+  }
+  write<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T, prepare?: (previous: string) => StampEdit,
+    protect?: Protection): T {
     let next = ''
     const result = transaction(db, () => {
       // Serialize alignment with every other writer of this role. A
@@ -152,7 +168,7 @@ export class Continuity {
           next, previous), 'CONTINUITY_MISMATCH')
       }
       return value
-    })
+    }, false, protect)
     // Return only after the independent witness confirms this exact commit.
     check(this.#align(db) === next, 'CONTINUITY_MISMATCH')
     return result

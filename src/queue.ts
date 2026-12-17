@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { chainSchema, check, Continuity, database, isolatedChange, one, transaction } from './sqlite.js'
+import { chainSchema, check, Continuity, database, isolatedChange, one, transaction, type Protection } from './sqlite.js'
 
 type Role = 'host' | 'source' | 'receiver'
 
@@ -121,7 +121,36 @@ export class SimulationStore {
     } catch (error) { this.db.close(); throw error }
   }
   snapshot<T>(read: (stamp: string) => T) { return this.#progress.snapshot(this.db, read) }
-  progress() { return this.snapshot(stamp => stamp) }
+  #admitting = false
+  progress() {
+    // A final decision sees the original receiver snapshot. No result
+    // has been staged yet and nested writes remain forbidden.
+    return this.#admitting ? this.#progress.reserved(this.db) : this.snapshot(stamp => stamp)
+  }
+  accept(protect: Protection, fn: () => void, edit?: 'pending') {
+    check(this.#role === 'receiver')
+    this.#progress.write(this.db, fn, previous => queueChange(this.db, this.#role, previous, edit), commit => {
+      this.#admitting = true
+      try { protect(() => { this.#admitting = false; commit() }) }
+      finally { this.#admitting = false }
+    })
+  }
+  // Reserve write exclusion only. The protected receiver is the only
+  // business store that changes while these two reservations are held.
+  reserve(body: (seals: Seals) => void) {
+    check(this.#role !== 'receiver')
+    transaction(this.db, () => {
+      const seals = decode(this.#progress.reserved(this.db), this.#role)
+      this.checked('pending')
+      if (this.#role === 'host') check(seals.clock === clockFloor(this.db), 'CLOCK_MISMATCH')
+      body(seals)
+    })
+  }
+  pendingSeal() {
+    const tip = one<{ current: string }>(this.db, 'SELECT current FROM continuity WHERE singleton=1')
+    check(tip, 'MISSING_CONTINUITY')
+    return decode(tip.current, this.#role).pending
+  }
   // Only the authority sampling time may advance its independently witnessed
   // floor. Carry the previous queue seal through this decision unchanged.
   decision<T>(sampled: () => number, fn: () => T) {
