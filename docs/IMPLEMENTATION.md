@@ -232,3 +232,7 @@ node --test test/{grant-batch,controller-wait,object-order,receiver-lookup,media
 ### alpha.11 终审返回后复验
 
 运行 `node --test test/commit-live.test.mjs test/commit-order.test.mjs`。把前一份测试原样放到已构建的 alpha.10 副本的 test 目录，单独运行以对照。只统计断言失败，另核实无取消、跳过及加载失败。换版恢复使用 `node test/upgrade.mjs <已构建的旧引擎目录>`，支持 alpha.2 至 alpha.10。
+
+## α13 实施顺序
+
+需求沿用本机模拟、单写、逐主体停止、历史交接及不重投约束。按 [十二维扩展验收](AUTHORITY.md) 先运行独立模型，再分别验证执行配对中断、保管库归属、撤回原件与确认、回执清单及剩余项。持久化与身份在执行库和模拟端各自实现，控制器只要求端口提供可核对的同步结果。不得借由工作台、媒体检测或规则包写入发布事实。保留原有模型、时序、变异与跨版恢复验收。
