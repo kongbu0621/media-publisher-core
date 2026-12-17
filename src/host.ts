@@ -1,4 +1,4 @@
-import { approvalSnapshot, authoritySchema, closeQueries, issueQuery, pair, queryEpoch, requireOwner,
+import { approvalSnapshot, authoritySchema, closeQueries, issueQuery, pair, queryEpoch, requireOwner, selectOwner,
   type LookupScope, type LookupTerms } from './authority.js'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -160,12 +160,17 @@ export class SimulatedHost implements Host {
     this.#host = new SimulationStore(dir, 'host', schema + ';' + authoritySchema(this.#location), options.initialize === true)
     try { this.#source = new SimulationStore(dir, 'source', source, options.initialize === true) }
     catch (e) { this.#host.close(); throw e }
-    bindAuthority(this, root => {
+    const preflight = (root: string) => {
       check(root === this.#execution, 'EXECUTION_MISMATCH')
       const legacy = one<{user_version:number}>(this.#db, 'PRAGMA user_version')!.user_version === 2
       if (legacy) check(this.#legacy, 'LEGACY_EXECUTION_REQUIRED')
       if (legacy || one(this.#db, 'SELECT 1 FROM authority WHERE ledger IS NOT NULL'))
         check(existsSync(join(root, 'controller.sqlite')) && existsSync(join(root, 'execution.sqlite')), 'MISSING_STORE')
+    }
+    bindAuthority(this, {
+      preflight,
+      select: (store, empty) => selectOwner(this.#db, this.#location, store, this.#legacy, empty),
+      paired: store => requireOwner(this.#db, this.#location, store)
     })
   }
   close() { try { this.#source.close() } finally { this.#host.close() } }

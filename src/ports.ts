@@ -34,10 +34,16 @@ export function stopOwner(item: Withdrawal) {
   requireThat(store, 'UNCONFIRMED_STOP')
   return store
 }
-const authorities = new WeakMap<Host, (root: string) => void>()
+interface LocalAuthority {
+  preflight(root: string): void
+  select(store: string, empty: boolean): string
+  paired(store: string): string
+}
+const authorities = new WeakMap<Host, LocalAuthority>()
 const decisions = new WeakMap<Challenge, { host: Host; finish: Finalizer } | null>()
-export function bindAuthority(host: Host, preflight: (root: string) => void) { authorities.set(host, preflight) }
-export function preflight(host: Host, root: string) { authorities.get(host)?.(root) }
+export function bindAuthority(host: Host, local: LocalAuthority) { authorities.set(host, local) }
+export function localAuthority(host: Host) { return authorities.get(host) }
+export function preflight(host: Host, root: string) { localAuthority(host)?.preflight(root) }
 export function recordDecision(host: Host, q: Challenge, finish: Finalizer) {
   decisions.set(q, decisions.has(q) ? null : { host, finish })
 }

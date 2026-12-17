@@ -37,8 +37,7 @@ export function approvalSnapshot(value: LookupApproval) {
 
 // Persist the deployment choice before the first controller is allowed to
 // enroll. An interrupted pairing can be completed only by that same store.
-export function authoritySchema(location: string) {
-  const host = randomUUID()
+export function authoritySchema(location: string, host: string = randomUUID()) {
   return `CREATE TABLE authority(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     host TEXT NOT NULL, location TEXT NOT NULL, ledger TEXT, paired INTEGER NOT NULL CHECK(paired IN (0,1)),
     seal TEXT NOT NULL, queries TEXT NOT NULL) STRICT;
@@ -58,6 +57,20 @@ export function requireOwner(db: DatabaseSync, location: string, ledger: string)
   requireThat(o.paired && o.ledger === ledger, 'UNCOORDINATED_RECEIVER')
   return o.host
 }
+// The old host has no UUID. Only a verified deployment may migrate, and
+// the selection must survive rollback of the first host transaction.
+function migrationOwner(location: string, ledger: string) {
+  return digest(['legacy-host/v1', location, ledger])
+}
+export function selectOwner(db: DatabaseSync, location: string, ledger: string, legacy: string|undefined, empty: boolean) {
+  if (one<{user_version:number}>(db, 'PRAGMA user_version')!.user_version === 2) {
+    check(legacy === ledger, 'LEGACY_EXECUTION_REQUIRED')
+    return migrationOwner(location, ledger)
+  }
+  const o = owner(db, location)
+  check(!o.paired && (o.ledger === null ? empty : o.ledger === ledger), 'EXECUTION_MISMATCH')
+  return o.host
+}
 export function pair(db: DatabaseSync, location: string, ledger: string, previous: string|null,
   write: (fn: () => string) => string, legacy: string|undefined, empty: boolean) {
   const state = () => one<{user_version:number}>(db, 'PRAGMA user_version')!.user_version
@@ -69,7 +82,7 @@ export function pair(db: DatabaseSync, location: string, ledger: string, previou
   return write(() => {
     if (state() === 2) {
       check(legacy === ledger && previous === null, 'LEGACY_EXECUTION_REQUIRED')
-      db.exec(authoritySchema(location) + '; PRAGMA user_version=4')
+      db.exec(authoritySchema(location, migrationOwner(location, ledger)) + '; PRAGMA user_version=4')
     } else check(owner(db, location).ledger !== null || empty, 'EXECUTION_MISMATCH')
     const o = owner(db, location)
     check(!o.paired && (o.ledger === null || o.ledger === ledger) &&

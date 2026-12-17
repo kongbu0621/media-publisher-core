@@ -1,3 +1,4 @@
+import { localAuthority } from './ports.js'
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { closeSync, existsSync, openSync, realpathSync, statSync } from 'node:fs'
@@ -407,18 +408,38 @@ export class Ledger {
   connect(host: import('./ports.js').Host) {
     const prior = one(this.db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='execution_authority'")
       ? this.#anchor() : null
-    const bind = (previous: string|null) => syncResult(host.bindExecution(this.identity, this.root, previous,
-      !one(this.db, 'SELECT 1 FROM commands LIMIT 1')))
+    const empty = !one(this.db, 'SELECT 1 FROM commands LIMIT 1')
+    const local = localAuthority(host)
+    const intent = one(this.db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='execution_intent'")
+    let selected: string | undefined
+    if (!prior && (local || intent)) {
+      check(local, 'EXECUTION_MISMATCH')
+      selected = local.select(this.identity, empty)
+      const seal = digest(['select/v1', this.identity, this.root, selected])
+      // Reserve the choice before calling the host. A crash here must
+      // not leave another host free to adopt the same empty ledger.
+      this.write(db => {
+        if (!intent) {
+          db.exec('CREATE TABLE execution_intent(singleton INTEGER PRIMARY KEY CHECK(singleton=1), seal TEXT NOT NULL) STRICT')
+          change(db, 'INSERT INTO execution_intent VALUES(1,?)', seal)
+        }
+        check(one(db, 'SELECT 1 FROM execution_intent WHERE singleton=1 AND seal=?', seal), 'EXECUTION_MISMATCH')
+      })
+    }
+    const bind = (previous: string|null) => syncResult(host.bindExecution(this.identity, this.root, previous, empty))
     const pinned = bind(prior)
     id(pinned)
+    check(!selected || selected === pinned, 'EXECUTION_MISMATCH')
     if (prior === null) {
       this.write(db => {
         db.exec('CREATE TABLE execution_authority(singleton INTEGER PRIMARY KEY CHECK(singleton=1),host TEXT NOT NULL,seal TEXT NOT NULL) STRICT')
         change(db, 'INSERT INTO execution_authority VALUES(1,?,?)', pinned, digest([this.identity,this.root,pinned]))
         check(this.#anchor() === pinned)
+        if (selected) db.exec('DROP TABLE execution_intent')
       })
       check(bind(pinned) === pinned, 'EXECUTION_MISMATCH')
     } else check(pinned === prior, 'EXECUTION_MISMATCH')
+    if (local) check(local.paired(this.identity) === pinned, 'EXECUTION_MISMATCH')
     this.#hostId = pinned
   }
   bound() {
