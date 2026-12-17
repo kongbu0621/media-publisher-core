@@ -2,7 +2,7 @@
 
 ## 所有权
 
-使用本机独占的状态目录。在空目录首次建库时显式传 `initialize: true`。后续启动省略该选项。若文件丢失、版本不符或无法核对，不要通过重新初始化来恢复。正式引擎使用 Node 内置 `node:sqlite`，除控制文件外的数据文件使用 WAL、FULL 同步、外键和 STRICT 表。`execution.sqlite`、`host.sqlite` 和 `receiver.sqlite` 使用 `user_version=2`，`source.sqlite` 使用 `user_version=3`，两个进度文件均为 `user_version=1`。并发写入遇忙立即返回错误。所有持久化决定都在短事务内完成。
+使用本机独占的状态目录。在空目录首次建库时显式传 `initialize: true`。后续启动省略该选项。若文件丢失、版本不符或无法核对，不要通过重新初始化来恢复。正式引擎使用 Node 内置 `node:sqlite`，除控制文件外的数据文件使用 WAL、FULL 同步、外键和 STRICT 表。`execution.sqlite` 和 `receiver.sqlite` 使用 `user_version=2`，配对后的 `host.sqlite` 使用 `user_version=4`，`source.sqlite` 使用 `user_version=3`，两个进度文件均为 `user_version=1`。并发写入遇忙立即返回错误。所有持久化决定都在短事务内完成。
 
 | 文件 | 持有者和用途 |
 | --- | --- |
@@ -10,7 +10,7 @@
 | `execution.sqlite` | 唯一执行库，只有持有控制权的 Publisher 写入。旁路观察使用 `inspect` 的只读事务 |
 | `continuity.sqlite` | 仅保存上次已确认的随机提交标识，独立于执行库。没有授权、动作或业务结果 |
 | `simulation-progress.sqlite` | 同一目录内的模拟端口共用。每个角色只写自己的提交标识，不记录发布内容或授权 |
-| `host.sqlite` | 模拟宿主保存 `grants`、`revoked`、`revocation_seals`、单调时钟下界和 `inbox`。授权与执行库提交各自独立 |
+| `host.sqlite` | 模拟宿主保存 `authority`、`lookups`、`grants`、`revoked`、`revocation_seals`、单调时钟下界和 `inbox`。授权与执行库提交各自独立 |
 | `source.sqlite` | 模拟来源保管待办，宿主准确接收后才删除。`pauses` 存放待确认的撤权、撤回范围摘要 |
 | `receiver.sqlite` | 模拟平台接收流水 `hits` 和可重投的 `events`。流水不按动作号去重。引擎无权从接收次数推导未发送 |
 
@@ -163,3 +163,13 @@ ORDER BY op;
 ## alpha.11 同一操作只接收一次
 
 沿用 `receiver_operation` 索引。自动和人工写入在接收写事务中检查同一操作号是否已有流水，已有则整次拒绝。保留非唯一索引，旧库的重复流水仍可逐条检查。主动查询沿用原操作号，不新增流水。独立观察由事件号去重。新增的时钟采样复用宿主原有时间下界及进度见证，不变更表结构。
+
+## alpha.12 配对与升级
+
+1. 停止所有旧进程。成套备份控制、执行、宿主、来源、接收及各自进度文件，保留 WAL 中未合并的提交。核实原部署的主机、实际路径和备份时点。禁止不同版本的进程交替写入。
+2. 对有配套进度的旧部署，使用已核实归属的备份或部署清单取得原执行库号。用只读连接分别在原 `controller.sqlite`、`execution.sqlite` 运行 `SELECT id FROM store_identity WHERE singleton=1` 交叉核对。两个值相等只能证明这两个文件配套。不可把当前打开目录的查询结果直接当作宿主授权。无法独立确定归属时仅做只读核实。
+3. 新建时设置 `initialize:true`。升级时禁止初始化，先构造平台，再以 `new SimulatedHost(hostDir, adapter, { legacyExecutionId, executionDirectory })` 打开原宿主，保留原监督配置。执行目录默认与宿主相同，分开部署时每次都须指定同一规范路径。旧 v2 宿主缺少已核实编号或编号不符时拒绝配对。与模拟器进度文件不兼容的早期开发库不在升级范围。
+4. 在原执行目录创建 Publisher。控制锁覆盖配对全程。宿主在一次事务内升级到 v4 并固定宿主号、位置摘要及执行库号。执行库在独立事务中写入 `execution_authority`，随后宿主确认配对。两次提交间崩溃时以相同配置重开。已完成配对的任一侧缺失、位置改变、替换同路径文件，均不得通过重新初始化或重写配对强行恢复。
+5. 执行 `recover()`，读回原目标、未决操作号、停止待办和接收次数。完成后无需再提供旧库号。若确需回退，停写并完整恢复兼容副本，再人工核对期间已产生的外部结果。不能用部分文件回滚重新取得发布资格。
+
+`lookups` 保存原范围、批准资料、监督代次、启用状态和逐行摘要。`authority` 保存按批准号排序的摘要集合，用于识别行的缺失和错位。查询及撤权对历史查询批准全量校验，成本随累计批准数线性增长。保留已关闭的记录以防退回原授权。规模实验未验证海量独立查询批准。摘要用于发现不一致，不抵抗整套离线改写。

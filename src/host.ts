@@ -1,15 +1,17 @@
+import { approvalSnapshot, authoritySchema, closeQueries, issueQuery, pair, queryEpoch, requireOwner,
+  type LookupScope, type LookupTerms } from './authority.js'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
-import { command, freeze, grantRefused, hash, id, integer, key, Refusal, requireThat, syncResult, verifyCommand } from './contract.js'
+import { command, copy, exact, freeze, grantRefused, hash, id, integer, key, Refusal, requireThat, syncResult, verifyCommand } from './contract.js'
 import type { Approval, Command, Plan, PlannedTarget, TargetKey } from './contract.js'
 import { checkWindow } from './execution.js'
 import { receipt, uniqueReceipts, type Receipt } from './events.js'
 import { all, check, directory, isolatedChange, one, scopedChange } from './sqlite.js'
 import { SimulationStore } from './queue.js'
-import { bindAuthority, isFinalCheck, readBatch, recordDecision, type Finalizer, type Host, type Challenge, type Reply, type Sender, type Withdrawal } from './ports.js'
+import { bindAuthority, stopOwner, isFinalCheck, readBatch, recordDecision, type Finalizer, type Host, type Challenge, type Reply, type Sender, type Withdrawal } from './ports.js'
 
 // Only the built-in simulator can additionally check the underlying
 // SQLite commits without re-entering a sender port after the last sample.
@@ -120,6 +122,10 @@ function remove(store: SimulationStore, events: readonly Receipt[]) {
 
 export interface HostOptions {
   initialize?: boolean
+  /** Pin a separate execution directory before provisioning, if needed. */
+  executionDirectory?: string
+  /** Only for an unpaired old host. Supply an independently verified ledger ID. */
+  legacyExecutionId?: string
   clock?: () => number
   /** For a worker using a live supervising process. Never reload an epoch from disk. */
   current?: (nonce: string) => { nonce: string; epoch: string; active: boolean }
@@ -133,6 +139,9 @@ export class SimulatedHost implements Host {
   readonly #host: SimulationStore
   readonly #source: SimulationStore
   get #db() { return this.#host.db }
+  readonly #location: string
+  readonly #execution: string
+  readonly #legacy: string|undefined
   readonly #sender: Sender
   readonly #options: HostOptions
   readonly #epoch = randomUUID()
@@ -142,15 +151,45 @@ export class SimulatedHost implements Host {
 
   constructor(path: string, sender: Sender, options: HostOptions = {}) {
     const dir = directory(path)
+    this.#execution = directory(options.executionDirectory ?? path)
+    this.#location = digest([dir, this.#execution])
+    this.#legacy = options.legacyExecutionId
     this.#sender = sender
     this.#options = options
     check(existsSync(join(dir, 'host.sqlite')) === existsSync(join(dir, 'source.sqlite')), 'MISSING_STORE')
-    this.#host = new SimulationStore(dir, 'host', schema, options.initialize === true)
+    this.#host = new SimulationStore(dir, 'host', schema + ';' + authoritySchema(this.#location), options.initialize === true)
     try { this.#source = new SimulationStore(dir, 'source', source, options.initialize === true) }
     catch (e) { this.#host.close(); throw e }
-    bindAuthority(this)
+    bindAuthority(this, root => {
+      check(root === this.#execution, 'EXECUTION_MISMATCH')
+      const legacy = one<{user_version:number}>(this.#db, 'PRAGMA user_version')!.user_version === 2
+      if (legacy) check(this.#legacy, 'LEGACY_EXECUTION_REQUIRED')
+      if (legacy || one(this.#db, 'SELECT 1 FROM authority WHERE ledger IS NOT NULL'))
+        check(existsSync(join(root, 'controller.sqlite')) && existsSync(join(root, 'execution.sqlite')), 'MISSING_STORE')
+    })
   }
   close() { try { this.#source.close() } finally { this.#host.close() } }
+  bindExecution(storeId: string, root: string, previous: string|null, empty: boolean) {
+    check(root === this.#execution, 'EXECUTION_MISMATCH')
+    return pair(this.#db, this.#location, storeId, previous, fn => this.#host.write(fn), this.#legacy, empty)
+  }
+  approveLookup(scope: LookupScope, terms: LookupTerms) {
+    const values = copy(terms)
+    exact(values, 'lookupId startsAt expiresAt approvedBy authorizationRef')
+    const a = approvalSnapshot({ ...values, scope })
+    this.#host.write(() => {
+      const c = grant(this.#db, a.scope.requestId).c
+      requireThat(!checkedRevocations(this.#db, c).some(r => r.subject === key(a.scope) && r.pending), 'STOP_PENDING')
+      issueQuery(this.#db, this.#location, c, a, this.#current(randomUUID()))
+    })
+    return a
+  }
+  revokeLookup(lookupId: string) {
+    id(lookupId)
+    this.#host.write(() => {
+      requireThat(closeQueries(this.#db, this.#location, a => a.lookupId === lookupId), 'NO_APPROVAL')
+    })
+  }
   access(_requestId: string, _purpose: 'READ' | 'STOP' | 'REPORT') { return true }
   #current(nonce: string) {
     const current = this.#options.current
@@ -246,6 +285,10 @@ export class SimulatedHost implements Host {
         const row = one<{ pending: number }>(this.#db, 'SELECT pending FROM revoked WHERE request=? AND subject=?', c.requestId, k)
         check(row && (!withdraw || row.pending === 1), 'REVOCATION_NOT_SAVED')
         sealRevocations(this.#db, c)
+        // Legacy v2 has no independent query grants. An offline supervisor
+        // must still be able to stop the original command before migration.
+        if (one<{user_version:number}>(this.#db, 'PRAGMA user_version')!.user_version === 4)
+          closeQueries(this.#db, this.#location, a => a.scope.requestId === request && key(a.scope) === k)
       })
     } catch (error) {
       if (failures.length) throw new AggregateError([...failures, error], 'REVOCATION_FAILED')
@@ -279,6 +322,7 @@ export class SimulatedHost implements Host {
   }
   confirmStop(w: Withdrawal) {
     this.#host.write(() => {
+      requireOwner(this.#db, this.#location, stopOwner(w))
       const request = w.command.requestId
       check(grant(this.#db, request).c.payloadDigest === w.command.payloadDigest)
       checkedRevocations(this.#db, w.command)
@@ -354,8 +398,20 @@ export class SimulatedHost implements Host {
     check(one(this.#db, 'SELECT 1 FROM clock WHERE last=?', now))
   }
 
+  #authorization(q: Challenge, c: Command, publisher: string) {
+    requireOwner(this.#db, this.#location, q.storeId)
+    if (q.point !== 'LOOKUP') {
+      requireThat(!q.lookup, 'LOOKUP_SCOPE')
+      return publisher
+    }
+    const request = q.lookup
+    requireThat(request && request.scope.storeId === q.storeId && q.subjects.length === 1 &&
+      key(request.scope) === key(q.subjects[0]!), 'LOOKUP_SCOPE')
+    return queryEpoch(this.#db, this.#location, c, request) ?? publisher
+  }
+
   #window(q: Challenge, c: Command, target: PlannedTarget, end: number) {
-    checkWindow(c, [target], end, q.point === 'LOOKUP')
+    checkWindow(q.lookup?.approval ? {approval:q.lookup.approval} : c, [target], end, q.point === 'LOOKUP')
     if (q.objectsExpireAt !== undefined) {
       integer(q.objectsExpireAt)
       requireThat(end < q.objectsExpireAt, 'EXPIRED_OBJECT')
@@ -393,8 +449,8 @@ export class SimulatedHost implements Host {
       requireThat(sender?.progress() === progress, 'EVIDENCE_CHANGED')
       this.#host.reserve(host => this.#source.reserve(source => {
         const saved = grant(this.#db, c.requestId)
-        requireThat(saved.c.payloadDigest === c.payloadDigest && saved.epoch === epoch, 'HOST_CHANGED')
-        requireThat(!checkedRevocations(this.#db, saved.c).some(r => r.subject === subject), 'REVOKED')
+        requireThat(saved.c.payloadDigest === c.payloadDigest && this.#authorization(q, saved.c, saved.epoch) === epoch, 'HOST_CHANGED')
+        requireThat(!checkedRevocations(this.#db, saved.c).some(r => r.subject === subject && (!q.lookup?.approval || r.pending)), 'REVOKED')
         this.#requireReady()
         // Compare the pending sets, not the whole store stamps. A sibling
         // may have completed a withdrawal without changing either queue.
@@ -413,7 +469,8 @@ export class SimulatedHost implements Host {
     let accept: Finalizer | undefined
     try {
       this.#host.decision(() => this.#lastSample, () => {
-        const { c, epoch } = grant(this.#db, q.command.requestId)
+        const { c, epoch: publisher } = grant(this.#db, q.command.requestId)
+        const epoch = this.#authorization(q, c, publisher)
         requireThat(c.payloadDigest === q.command.payloadDigest, 'HOST_CHANGED')
         this.#requireEpoch(q.nonce, epoch)
         this.#requireReady()
@@ -430,7 +487,7 @@ export class SimulatedHost implements Host {
           ])
           const pendingSubjects = new Set(events.map(key))
           const revoked = checkedRevocations(this.#db, c)
-          const revokedSubjects = new Set(revoked.map(row => row.subject))
+          const revokedSubjects = new Set(revoked.filter(row => !q.lookup?.approval || row.pending).map(row => row.subject))
           for (const t of q.subjects) {
             requireThat(!revokedSubjects.has(key(t)), 'REVOKED')
             requireThat(!pendingSubjects.has(key(t)), 'EVIDENCE_PENDING')

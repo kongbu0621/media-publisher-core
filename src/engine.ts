@@ -1,3 +1,6 @@
+import { digest } from '@kongbu0621/media-platform-specs'
+import { approvalSnapshot, type LookupApproval, type LookupScope } from './authority.js'
+export type { LookupApproval, LookupScope, LookupTerms, LookupRequest } from './authority.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { decide, type DecisionOptions } from './decision.js'
 import { nextAction } from './state.js'
@@ -14,8 +17,8 @@ import type { Claim, ManualReport, Original, TargetState, TargetView } from './l
 import { requireCurrentMedia, delivery, Lifetime, objectsValid } from './execution.js'
 import type { Adapter, Delivery, Media } from './execution.js'
 import { observeBatch, receipt } from './events.js'
-import { readBatch, type Checkpoint, type Host, type Withdrawal } from './ports.js'
-import { change, check, one, scopedChange, transaction } from './sqlite.js'
+import { preflight, proveStop, readBatch, type Checkpoint, type Host, type Withdrawal } from './ports.js'
+import { change, check, directory, one, scopedChange, transaction } from './sqlite.js'
 
 export { createPlan, createPlan as plan, approvalFor, Refusal } from './contract.js'
 export { revision } from './execution.js'
@@ -71,7 +74,15 @@ export class Publisher {
     this.#adapter = options.adapter
     this.#media = options.media
     this.#checkpoint = options.checkpoint
-    this.#store = new Ledger(options.directory, options.initialize === true)
+    const root = directory(options.directory)
+    preflight(this.#host, root)
+    this.#store = new Ledger(root, options.initialize === true)
+    try { this.#store.connect(this.#host) }
+    catch (error) { this.#store.close(); throw error }
+  }
+  #bound() {
+    this.#store.bound()
+    this.#store.connect(this.#host)
   }
   #open() {
     requireThat(!this.#closing && !this.#deciding && !this.#syncing, 'CONTROLLER_UNAVAILABLE')
@@ -92,6 +103,7 @@ export class Publisher {
       this.#store.term = undefined
       const pending = this.#bar(active => active.dispatched)
       for (const id of pending) this.#interrupt(id)
+      this.#bound()
       this.#store.recover()
     } finally { this.#deciding = false }
     this.sync()
@@ -115,6 +127,7 @@ export class Publisher {
     check(!this.#syncing && !this.#deciding, 'REENTRANT_SYNC')
     this.#syncing = true
     try {
+      this.#bound()
       // A host may recycle its pending array and entries on the first ack.
       // Own this batch first, rebuilding shared commands once per object.
       const commands = new Map<Command, Command>()
@@ -147,6 +160,7 @@ export class Publisher {
       for (const e of pending) check(syncResult(this.#host.verify(e)) === true, 'UNVERIFIED_INBOX')
       if (!pending.length) return
       const accepted = this.#store.write(db => observeBatch(db, pending))
+      if (accepted.length) this.#bound()
       if (accepted.length > 1 && this.#host.acknowledgeBatch) {
         syncResult(this.#host.acknowledgeBatch(Object.freeze(accepted)))
       } else for (const e of accepted) syncResult(this.#host.acknowledge(e))
@@ -278,7 +292,10 @@ export class Publisher {
       check(key(t) === key(w.subject))
       return { t, expected: t.version }
     })
-    this.#stopReply(() => this.#host.confirmStop(w), 'ack')
+    this.#bound()
+    proveStop(w, this.#store.identity, () => {
+      this.#stopReply(() => this.#host.confirmStop(w), 'ack')
+    })
   }
   reportManual(targetId: string, report: ManualReport) {
     this.#open()
@@ -302,10 +319,21 @@ export class Publisher {
   async beginHandoff(targetId: string, expected: number) {
     return this.#use(targetId, expected, 'HANDOFF')
   }
-  async reconcile(targetId: string, expected = this.target(targetId).version) {
-    return this.#use(targetId, expected, 'VERIFY_ONLY')
+  #scope(o: Original): LookupScope {
+    const op = issued(o.state)
+    requireThat(nextAction(o) === 'VERIFY_ONLY' && op && (op.permit || op.action.step === 'HANDOFF'), 'NO_LOOKUP')
+    return freeze({storeId:this.#store.identity, requestId:o.command.requestId, payloadDigest:o.command.payloadDigest,
+      platform:o.target.platform, stableAccountId:o.target.stableAccountId, targetId:o.state.targetId, operationId:op.operationId})
   }
-  async #use(targetId: string, expected: number, mode: 'RUN' | 'HANDOFF' | 'VERIFY_ONLY'): Promise<Execution> {
+  lookupScope(targetId: string) {
+    this.#open()
+    this.#store.ready()
+    return this.#scope(this.#load(targetId))
+  }
+  async reconcile(targetId: string, expected = this.target(targetId).version, approval?: LookupApproval) {
+    return this.#use(targetId, expected, 'VERIFY_ONLY', approval === undefined ? undefined : approvalSnapshot(approval))
+  }
+  async #use(targetId: string, expected: number, mode: 'RUN' | 'HANDOFF' | 'VERIFY_ONLY', approval?: LookupApproval): Promise<Execution> {
     this.#open()
     const term = this.#store.ready()
     requireThat(!this.#active.has(targetId), 'ALREADY_ACTIVE')
@@ -328,7 +356,7 @@ export class Publisher {
     try {
       this.#calling.run(life, () => {
         life.scope.task('borrowers', async () => {
-          try { await this.#execute(life, o, term, mode, errors) }
+          try { await this.#execute(life, o, term, mode, errors, approval) }
           catch (error) { errors.push(error) }
           finally { done.resolve() }
         }, 100)
@@ -357,17 +385,21 @@ export class Publisher {
     }
   }
 
-  async #execute(life: Lifetime, o: Original, term: string, mode: string, errors: unknown[]) {
+  async #execute(life: Lifetime, o: Original, term: string, mode: string, errors: unknown[], approval?: LookupApproval) {
     const { state: t, command: c, target } = o
     const { targetId, version } = t
     const manual = mode === 'HANDOFF'
     const lookup = mode === 'VERIFY_ONLY'
+    const scope = lookup ? this.#scope(o) : undefined
     let pending: Promise<void> | undefined
     // This is a veto, never a second grant. A synchronous local receipt
     // can settle or dispute the operation between dispatch and acceptance.
     const dispatch = (expected: number, verify: (db: DatabaseSync, now: number) => Delivery) => {
       const point = lookup ? 'LOOKUP' : manual ? 'DISPLAY' : 'DELIVER'
-      const options = lookup ? {} : { objects: t.objects }
+      const options = scope
+        ? {lookup:{scope, ...(approval ? {approval} : {})}}
+        : {objects:t.objects}
+      if (approval) requireThat(scope && digest(approval.scope) === digest(scope), 'LOOKUP_SCOPE')
       // Only replay the terminal read. Never repeat registration, claim,
       // permit, handoff intent or the adapter call itself.
       const validate = (accept?: DecisionOptions<Delivery>['accept']) => this.#guardDecision(() =>
@@ -399,6 +431,7 @@ export class Publisher {
           expect(record.state, version)
           const op = issued(record.state)
           requireThat(op && (op.permit || op.action.step === 'HANDOFF'), 'NO_LOOKUP')
+          requireThat(scope && digest(this.#scope(record)) === digest(scope), 'LOOKUP_SCOPE')
           life.operationId = op.operationId
           return delivery(record, op.operationId)
         })

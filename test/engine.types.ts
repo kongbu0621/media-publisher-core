@@ -37,3 +37,11 @@ reply.pending = [{ targetId: r.targetId, operationId: r.operationId }]
 reply.pending = [{ targetId: r.targetId }]
 // @ts-expect-error a progress read is synchronous
 sender.progress = async () => 'stamp'
+const lookup = host.approveLookup(p.lookupScope(t.targetId),
+  {lookupId:'query', startsAt:101, expiresAt:200, authorizationRef:'read', approvedBy:'user'})
+void p.reconcile(t.targetId, t.version, lookup)
+host.revokeLookup(lookup.lookupId)
+// @ts-expect-error a query grant cannot approve submission
+host.approve(plan, lookup)
+// @ts-expect-error a publish grant cannot substitute for an explicit read grant
+void p.reconcile(t.targetId, t.version, approval)

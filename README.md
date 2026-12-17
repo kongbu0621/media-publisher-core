@@ -1,6 +1,6 @@
 # media-publisher-core
 
-**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.11**
+**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.12**
 
 把审阅过的计划拆成独立目标，在本机 SQLite 保存每次提交、撤销、平台回执和恢复依据。重启后能区分已发布、仍在审核、已停止后续步骤和结果未知。内置适配器只模拟本机接收，不连接真实平台。
 
@@ -18,13 +18,19 @@
 
 引擎还会核对每条原始回执。即使最新查询省略了作品号，先前或迟到的作品关联仍会阻止错误接续。原件缺失或与绑定记录不符时，保留待办，先修复存储再恢复。详见[回执完整性测试](test/evidence.test.mjs)。
 
+## alpha.12 执行库归属和只读授权
+
+宿主和执行库双向固定身份。打开错目录时，控制器在读取撤回待办前退出。旧模拟宿主升级需要从可信部署清单取得原执行库号。自定义 Host 增加同步方法 `bindExecution`。升级前请先阅读[迁移步骤](docs/DATABASE.md#alpha12-配对与升级)。
+
+原发布批准过期或撤回后，可信宿主可以另授一份限时、限原操作的只读查询批准。已撤销的发布资格保持关闭。没有查到结果仍禁止补发。见[设计与验收边界](docs/AUTHORITY.md)、[调用方式](docs/API.md#独立查询批准)和[新旧版对照](docs/ACCEPTANCE.md)。
+
 ## alpha.11 宿主返回后的复核
 
 派发前和接收前分别核实原宿主、当前账号、适配器版本、监督代次和时间窗口。派发失败时不交出材料，接收失败时不写新流水。模拟器的主动操作只接受 Publisher 本次派发的原信号。已有回执仍可用 `emit` 或 `emitBatch` 交接。见[接口变化](docs/API.md)和[跨版对照](docs/ACCEPTANCE.md)。
 
 ## alpha.10 撤回与接收的先后
 
-模拟接收的分界点是接收库提交。撤权先提交时，直接发布、上传、人工展示和主动查询都会被拦截。接收先提交时，撤回可以停止后续步骤，已接收结果仍按原操作核实。撤回写入遇忙时保留原请求并重试撤回，不重复投稿。见[状态转换与事务边界](docs/DELIVERY.md)。
+模拟接收的分界点是接收库提交。撤权先提交时，直接发布、上传、人工展示和沿用此前批准的主动查询都会被拦截。接收先提交时，撤回可以停止后续步骤，已接收结果仍按原操作核实。撤回写入遇忙时保留原请求并重试撤回，不重复投稿。见[状态转换与事务边界](docs/DELIVERY.md)。
 
 升级前停止旧写入进程。通过 Publisher 使用内置模拟平台时，搭配同一模块实例的 SimulatedHost，包装层保留原挑战、接收器和信号。真实平台不会随本机数据库一起提交。
 
@@ -59,7 +65,7 @@ npm pack
 独立使用时在四个已构建仓库分别运行 `npm pack`，将产出的四个包放在消费项目目录，执行以下命令。三个运行时 peer 均用准确版本，示例无需账号。
 
 ```sh
-npm install ./kongbu0621-media-quality-core-0.1.0-alpha.6.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.6.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.11.tgz
+npm install ./kongbu0621-media-quality-core-0.1.0-alpha.6.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.6.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.12.tgz
 node node_modules/@kongbu0621/media-publisher-core/examples/local.mjs
 ```
 

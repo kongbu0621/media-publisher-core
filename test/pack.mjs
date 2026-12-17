@@ -16,7 +16,7 @@ try {
     const metadata = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
     const stage = join(dir, metadata.name.split('/')[1])
     mkdirSync(stage)
-    for (const f of ['package.json', 'README.md', 'LICENSE', 'dist', 'examples', 'docs/API.md', 'docs/DATABASE.md', 'docs/DELIVERY.md']) {
+    for (const f of ['package.json', 'README.md', 'LICENSE', 'dist', 'examples', 'docs/API.md', 'docs/AUTHORITY.md', 'docs/DATABASE.md', 'docs/DELIVERY.md']) {
       const from = join(root, f)
       if (existsSync(from)) cpSync(from, join(stage, f), { recursive: true })
     }

@@ -1,4 +1,4 @@
-// Exercise a real alpha.2 through alpha.10 database, without reproducing its schema in the test.
+// Exercise a real alpha.2 through alpha.11 database, without reproducing its schema in the test.
 // Usage: node test/upgrade.mjs /path/to/built/prior
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -18,11 +18,14 @@ const version = JSON.parse(readFileSync(join(prior,'package.json'))).version
 const legacy = version === '0.1.0-alpha.2'
 const renumbered = version === '0.1.0-alpha.4'
 const aspect = version === '0.1.0-alpha.5' || version === '0.1.0-alpha.6'
-const modern = ['0.1.0-alpha.7', '0.1.0-alpha.8', '0.1.0-alpha.9', '0.1.0-alpha.10'].includes(version)
+const modern = ['0.1.0-alpha.7', '0.1.0-alpha.8', '0.1.0-alpha.9', '0.1.0-alpha.10', '0.1.0-alpha.11'].includes(version)
 assert.ok(legacy || version === '0.1.0-alpha.3' || renumbered || aspect || modern)
 const epoch = randomUUID()
+// The source is the isolated fixture just created by the old engine.
+// Production migration must instead use a trusted deployment inventory.
+const migration = dir => ({ legacyExecutionId: sql(dir, 'SELECT id FROM store_identity')[0].id })
 function worker(root, dir, mode) {
-  const r = spawnSync(process.execPath, [join(root, 'test/worker.mjs'), dir, mode, epoch], {encoding:'utf8'})
+  const r = spawnSync(process.execPath, [join(root, 'test/worker.mjs'), dir, mode, epoch, ...(root === prior ? [] : [migration(dir).legacyExecutionId])], {encoding:'utf8'})
   assert.ifError(r.error)
   if (root === prior) assert.equal(r.signal, 'SIGKILL', r.stderr)
   else {
@@ -37,6 +40,19 @@ for (const mode of ['received', 'before']) {
     worker(prior, directory, mode)
     const hits = () => sql(directory,'SELECT subject,op FROM hits ORDER BY seq','receiver')
     const before = hits()
+    if (modern && mode === 'before') {
+      const probe = new SimulatedPlatform(directory)
+      for (const options of [{}, {legacyExecutionId:'another'}]) {
+        const wrong = new SimulatedHost(directory, probe, options)
+        try {
+          assert.throws(() => new Publisher({directory, adapter:probe, host:wrong, media}), /LEGACY_EXECUTION_REQUIRED/)
+          assert.equal(sql(directory, 'PRAGMA user_version', 'host')[0].user_version, 2)
+          assert.deepEqual(hits(), before)
+        } finally { wrong.close() }
+      }
+      probe.close()
+      console.log('unverified migration rejected', version)
+    }
     assert.equal(before.length, mode === 'received' ? 2 : 1)
     if (mode === 'received') {
       for (let i = 0; i < 4; i++) {
@@ -46,7 +62,7 @@ for (const mode of ['received', 'before']) {
       assert.deepEqual(worker(here, directory, 'resolve'), ['PUBLISHED', 'PUBLISHED'])
     }
     const adapter = new SimulatedPlatform(directory)
-    const host = new SimulatedHost(directory, adapter, {clock: () => 100, current: nonce => ({nonce, epoch, active: true})})
+    const host = new SimulatedHost(directory, adapter, {...migration(directory), clock: () => 100, current: nonce => ({nonce, epoch, active: true})})
     const old = inspect(directory, 'demo', host)
     assert.equal(old.verified, mode === 'received' ? 2 : 1)
     const p = new Publisher({directory, adapter, host, media})
@@ -122,7 +138,7 @@ if (!legacy && !modern) {
     if (renumbered || aspect) assert.throws(() => createPlan(data), /CONFLICTING_COVER/)
     else assert.equal(createPlan(data).state, 'BLOCKED')
     const adapter = new SimulatedPlatform(directory)
-    const host = new SimulatedHost(directory, adapter, opts)
+    const host = new SimulatedHost(directory, adapter, {...opts, ...migration(directory)})
     const p = new Publisher({ directory, adapter, host, media })
     try {
       p.recover()
@@ -197,7 +213,7 @@ if (version === '0.1.0-alpha.7' || version === '0.1.0-alpha.8') {
       await clean.shift()()
       for (let i = 0; i < 2; i++) {
         const adapter = new SimulatedPlatform(r.dir)
-        const host = new SimulatedHost(r.dir, adapter, opts)
+        const host = new SimulatedHost(r.dir, adapter, {...opts, ...migration(r.dir)})
         const p = new Publisher({ directory: r.dir, adapter, host, media })
         try {
           assert.throws(() => p.recover(), /UNVERIFIED_SOURCE|UNVERIFIED_INBOX/)

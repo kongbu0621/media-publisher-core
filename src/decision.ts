@@ -1,3 +1,4 @@
+import type { LookupRequest } from './authority.js'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { copy, freeze, integer, requireThat, syncResult, type Command, type PlannedTarget } from './contract.js'
@@ -10,6 +11,7 @@ export interface DecisionOptions<T> {
   // Only the receiver supplies this synchronous continuation. Run it
   // after checking the complete host response, never inside apply().
   accept?: Acceptance
+  lookup?: LookupRequest
   objects?: TargetState['objects']
 }
 
@@ -34,13 +36,14 @@ export function decide<T>(host: Host, store: Ledger, adapter: Adapter, term: str
     const deadlines = objects?.length
       ? { objectsExpireAt: objects.reduce((end, o) => Math.min(end, o.expiresAt), Number.MAX_SAFE_INTEGER) }
       : {}
-    const challenge = freeze({ nonce, point, command: c, subjects, ...deadlines })
+    const challenge = freeze({ nonce, point, command: c, subjects, storeId:store.identity, ...deadlines,
+      ...(options.lookup ? {lookup:options.lookup} : {}) })
     const returned: unknown = host.decide(challenge, reply => {
       requireThat(open && ++replies === 1, 'INVALID_REPLY')
       requireThat(reply?.nonce === nonce && reply.allowed === true, 'DENIED')
       const now = reply.now
       integer(now)
-      checkWindow(c, selected, now, point === 'LOOKUP')
+      checkWindow(options.lookup?.approval ? {approval:options.lookup.approval} : c, selected, now, point === 'LOOKUP')
       store.ready(term)
       const links = reply.pending
       const pending = links === undefined ? undefined : copy(links)

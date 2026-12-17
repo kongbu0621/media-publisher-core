@@ -5,13 +5,18 @@ import { test } from 'node:test'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Publisher } from '../dist/engine.js'
-import { rig, grant, follow, event } from './support.mjs'
+import { SimulatedHost, SimulatedPlatform } from '../dist/simulation.js'
+import { grant, follow, event } from './support.mjs'
 
+const { rig } = await import(pathToFileURL(resolve(process.argv[2], 'test/support.mjs')))
 const { Publisher: Old } = await import(pathToFileURL(resolve(process.argv[2], 'dist/engine.js')))
 for (const mode of ['DIRECT', 'MANUAL']) {
   for (const timing of ['before', 'after', 'later', 'grandchild', 'valid']) {
     test('T08 T25 T51 alpha.6 release ' + mode + ' ' + timing, async t => {
-      const { p, host, opts, adapter } = rig(t)
+      const live = {clock:()=>100, current:nonce=>({nonce,epoch:'fixture',active:true})}
+      const cleanup = []
+      let { p, host, opts, adapter, db, dir } = rig({after(fn){cleanup.push(fn)}}, {host:live})
+      t.after(cleanup[0])
       await p.close()
       const old = new Old({ ...opts, checkpoint(stage) { if (stage === 'INTENT') throw Error('no permit') } })
       const args = grant(host)
@@ -39,8 +44,12 @@ for (const mode of ['DIRECT', 'MANUAL']) {
         }
       } finally { await old.close() }
 
-      const current = new Publisher(opts)
-      t.after(() => current.close())
+      const legacyExecutionId = db('SELECT id FROM store_identity')[0].id
+      await cleanup[1]()
+      adapter = new SimulatedPlatform(dir)
+      host = new SimulatedHost(dir, adapter, {...live,legacyExecutionId})
+      const current = new Publisher({...opts, adapter, host})
+      t.after(async () => { await current.close(); host.close(); adapter.close() })
       current.recover()
       assert.equal(current.confirm(...args).targets[0].state, 'REJECTED')
       if (timing === 'before') assert.throws(() => current.confirm(...request), /TRANSFER_BLOCKED/)

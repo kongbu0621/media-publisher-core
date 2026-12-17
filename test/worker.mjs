@@ -46,7 +46,7 @@ const adapter = new SimulatedPlatform(directory, {
   offline: () => mode === 'resume'
 })
 const host = new SimulatedHost(directory, adapter, {
-  initialize, clock: () => 100,
+  initialize, legacyExecutionId:process.argv[5], clock: () => 100,
   current: nonce => ({ nonce, epoch, active: true }),
   checkpoint: point => { if (armed && point === mode) kill() }
 })

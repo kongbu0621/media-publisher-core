@@ -105,7 +105,7 @@ export class SimulationStore {
         check(!['host', 'source', 'receiver'].some(r => existsSync(join(dir, r + '.sqlite'))), 'MISSING_STORE')
       }
     }
-    this.db = database(dir, name, schema + ';' + chainSchema, initialize, role === 'source' ? 3 : 2)
+    this.db = database(dir, name, schema + ';' + chainSchema, initialize, role === 'source' ? 3 : role === 'host' ? 4 : 2, role === 'host' ? 2 : undefined)
     try {
       const initial = fresh ? encode(baseline(this.db, role)) : ''
       if (fresh) transaction(this.db, () =>

@@ -1,3 +1,4 @@
+import type { LookupRequest } from './authority.js'
 import { isProxy } from 'node:util/types'
 import { requireThat, syncResult } from './contract.js'
 import type { Command, TargetKey } from './contract.js'
@@ -10,6 +11,8 @@ export function isFinalCheck(point: Checkpoint) {
 
 export interface Challenge {
   nonce: string
+  storeId: string
+  lookup?: LookupRequest
   point: Checkpoint
   command: Command
   subjects: readonly TargetKey[]
@@ -20,9 +23,21 @@ export interface Challenge {
 // Only the built-in authority participates in these local reservations.
 export interface Acceptance { receiver: Sender; commit: () => void }
 export type Finalizer = (admission?: Acceptance) => void
-const authorities = new WeakSet<Host>()
+const stops = new WeakMap<Withdrawal, string>()
+export function proveStop(item: Withdrawal, storeId: string, ack: () => void) {
+  stops.set(item, storeId)
+  try { ack() } finally { stops.delete(item) }
+}
+export function stopOwner(item: Withdrawal) {
+  const store = stops.get(item)
+  stops.delete(item)
+  requireThat(store, 'UNCONFIRMED_STOP')
+  return store
+}
+const authorities = new WeakMap<Host, (root: string) => void>()
 const decisions = new WeakMap<Challenge, { host: Host; finish: Finalizer } | null>()
-export function bindAuthority(host: Host) { authorities.add(host) }
+export function bindAuthority(host: Host, preflight: (root: string) => void) { authorities.set(host, preflight) }
+export function preflight(host: Host, root: string) { authorities.get(host)?.(root) }
 export function recordDecision(host: Host, q: Challenge, finish: Finalizer) {
   decisions.set(q, decisions.has(q) ? null : { host, finish })
 }
@@ -46,6 +61,8 @@ export interface Withdrawal { command: Command; subject: TargetKey }
 /** Trusted local host. The callback runs synchronously under the host's
  * serialization boundary. It must be invoked exactly once, never cached. */
 export interface Host {
+  /** Pin the ledger on first call. Require the matching reverse anchor on confirmation and reopen. */
+  bindExecution(storeId: string, root: string, previous: string|null, empty: boolean): string
   access(requestId: string, purpose: 'READ' | 'STOP' | 'REPORT'): boolean
   decide(challenge: Challenge, apply: (reply: Reply) => void): void
   withdraw(command: Command, subject: TargetKey): void

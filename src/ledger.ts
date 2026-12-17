@@ -4,7 +4,7 @@ import { closeSync, existsSync, openSync, realpathSync, statSync } from 'node:fs
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { digest } from '@kongbu0621/media-platform-specs'
-import { freeze, id, integer, key, Refusal, requireThat, verifyCommand } from './contract.js'
+import { freeze, id, integer, key, Refusal, requireThat, syncResult, verifyCommand } from './contract.js'
 import type { Action, Command, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
 import type { Receipt } from './events.js'
 import { issued, negative, nextAction, project, releaseConflict, stoppedState, stopping, transferable } from './state.js'
@@ -348,12 +348,16 @@ export function batch(db: DatabaseSync, requestId: string, legacy = false): Batc
 // Only this connection may write the execution database. A separate SQLite
 // lock keeps network time out of transactions and dies with the process.
 export class Ledger {
+  readonly identity: string
+  readonly root: string
+  #hostId?: string
   readonly db: DatabaseSync
   readonly #lock: DatabaseSync
   readonly #continuity: Continuity
   term: string | undefined
   constructor(path: string, initialize: boolean) {
     const dir = directory(path)
+    this.root = dir
     const lock = join(dir, 'controller.sqlite')
     const file = join(dir, 'execution.sqlite')
     const fresh = !existsSync(lock)
@@ -378,6 +382,7 @@ export class Ledger {
       check(one(this.#lock, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='store_identity'"), 'STORE_MISMATCH')
       const storedId = one<{ id: string }>(this.#lock, identity)?.id
       check(storedId, 'STORE_MISMATCH')
+      this.identity = storedId
       this.db = database(dir, 'execution.sqlite', schema, fresh, 2)
       try {
         if (fresh) transaction(this.db, () => {
@@ -394,6 +399,32 @@ export class Ledger {
       throw error
     }
   }
+  #anchor() {
+    const row = one<{host:string;seal:string}>(this.db, 'SELECT * FROM execution_authority WHERE singleton=1')
+    check(row && row.seal === digest([this.identity,this.root,row.host]), 'EXECUTION_MISMATCH')
+    return row.host
+  }
+  connect(host: import('./ports.js').Host) {
+    const prior = one(this.db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='execution_authority'")
+      ? this.#anchor() : null
+    const bind = (previous: string|null) => syncResult(host.bindExecution(this.identity, this.root, previous,
+      !one(this.db, 'SELECT 1 FROM commands LIMIT 1')))
+    const pinned = bind(prior)
+    id(pinned)
+    if (prior === null) {
+      this.write(db => {
+        db.exec('CREATE TABLE execution_authority(singleton INTEGER PRIMARY KEY CHECK(singleton=1),host TEXT NOT NULL,seal TEXT NOT NULL) STRICT')
+        change(db, 'INSERT INTO execution_authority VALUES(1,?,?)', pinned, digest([this.identity,this.root,pinned]))
+        check(this.#anchor() === pinned)
+      })
+      check(bind(pinned) === pinned, 'EXECUTION_MISMATCH')
+    } else check(pinned === prior, 'EXECUTION_MISMATCH')
+    this.#hostId = pinned
+  }
+  bound() {
+    check(this.#lock.isTransaction && this.#hostId && this.#anchor() === this.#hostId &&
+      one<{id:string}>(this.db, 'SELECT id FROM store_identity WHERE singleton=1')?.id === this.identity, 'EXECUTION_MISMATCH')
+  }
   close() {
     this.term = undefined
     try { this.#continuity.close() } finally {
@@ -402,6 +433,7 @@ export class Ledger {
   }
   ready(term = this.term): string {
     requireThat(term && term === this.term && this.#lock.isTransaction, 'RECOVERY_REQUIRED')
+    this.bound()
     return term
   }
   write<T>(fn: (db: DatabaseSync) => T): T {

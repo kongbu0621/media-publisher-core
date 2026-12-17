@@ -133,7 +133,7 @@ export function requireCurrentMedia(c: Command, selected: readonly PlannedTarget
   for (const target of selected) requireThat(currentMedia(c, target), 'MEDIA_RECHECK_REQUIRED')
 }
 
-export function checkWindow(c: Command, selected: readonly PlannedTarget[], now: number, query: boolean) {
+export function checkWindow(c: {approval: Pick<Command['approval'], 'startsAt'|'expiresAt'>}, selected: readonly PlannedTarget[], now: number, query: boolean) {
   requireThat(now >= c.approval.startsAt && now < c.approval.expiresAt, 'EXPIRED_APPROVAL')
   for (const target of selected) checkEvidence(target, now, query)
 }

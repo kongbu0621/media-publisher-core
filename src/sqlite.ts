@@ -68,7 +68,7 @@ export function directory(path: string): string {
   return realpathSync(path)
 }
 
-export function database(dir: string, name: string, schema: string, initialize: boolean, version: 1 | 2 | 3 = 1): DatabaseSync {
+export function database(dir: string, name: string, schema: string, initialize: boolean, version: 1 | 2 | 3 | 4 = 1, legacy?: number): DatabaseSync {
   const file = join(dir, name)
   const exists = existsSync(file)
   check(exists || initialize, 'MISSING_STORE')
@@ -80,7 +80,8 @@ export function database(dir: string, name: string, schema: string, initialize: 
       db.exec('PRAGMA journal_mode=WAL')
       transaction(db, () => db.exec(schema + '; PRAGMA user_version=' + version))
     }
-    check(one<{ user_version: number }>(db, 'PRAGMA user_version')?.user_version === version &&
+    const actual = one<{ user_version: number }>(db, 'PRAGMA user_version')?.user_version
+    check((actual === version || (legacy !== undefined && actual === legacy)) &&
       one<{ journal_mode: string }>(db, 'PRAGMA journal_mode')?.journal_mode === 'wal', 'UNSUPPORTED_STORE')
     return db
   } catch (error) {
