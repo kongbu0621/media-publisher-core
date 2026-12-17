@@ -10,7 +10,7 @@ import type { Claim, Original } from './ledger.js'
 // Nested simulation callbacks use this same signal before any async wrapping.
 type CloseWaits = Set<{ target: CloseWaits }>
 const controllers = new WeakMap<object, CloseWaits>()
-type Borrower = { readonly owner: CloseWaits; stopped: boolean }
+type Borrower = { readonly owner: CloseWaits; stopped: boolean; check?: () => void }
 const borrowers = new WeakMap<AbortSignal, Borrower>()
 
 // Admission stops before the phase scheduler can dispatch an interrupt.
@@ -18,6 +18,7 @@ const borrowers = new WeakMap<AbortSignal, Borrower>()
 export function checkBorrow(signal: AbortSignal) {
   signal.throwIfAborted()
   if (borrowers.get(signal)?.stopped) throw new DOMException('This operation was aborted', 'AbortError')
+  borrowers.get(signal)?.check?.()
 }
 
 function circular(owner: CloseWaits, target: CloseWaits): boolean {
@@ -120,6 +121,11 @@ export class Lifetime {
   readonly scope = new ResourceScope()
   readonly interrupt = new AbortController()
   readonly finished = Promise.withResolvers<void>()
+  // A dispatch may sit in an adapter buffer after the final decision.
+  // Its original command and subject remain the unit of withdrawal.
+  binding = ''
+  dispatch(check: () => void) { this.#borrower.check = check }
+  get dispatched() { return this.#borrower.check !== undefined }
   operationId: string | null = null
   claim?: Claim
   startedStopped = false

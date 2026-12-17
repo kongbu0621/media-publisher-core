@@ -49,6 +49,10 @@ export function inspect(directory: string, requestId: string, host: Pick<Host, '
   } finally { db.close() }
 }
 
+function binding(c: Command, subject: TargetKey) {
+  return JSON.stringify([c.payloadDigest, key(subject)])
+}
+
 export class Publisher {
   readonly #store: Ledger
   readonly #host: Host
@@ -60,6 +64,7 @@ export class Publisher {
   readonly #closed = Promise.withResolvers<void>()
   #closing?: Promise<void>
   #deciding = false
+  #withdrawing: string | undefined
   #syncing = false
   constructor(options: Options) {
     this.#host = options.host
@@ -80,13 +85,31 @@ export class Publisher {
   }
   recover() {
     this.#open()
-    this.#store.recover()
+    // Retire already dispatched calls before a new term can start, even
+    // if recovery fails. Earlier checkpoints still check their exact term.
+    this.#deciding = true
+    try {
+      this.#store.term = undefined
+      const pending = this.#bar(active => active.dispatched)
+      for (const id of pending) this.#interrupt(id)
+      this.#store.recover()
+    } finally { this.#deciding = false }
     this.sync()
     this.#store.start()
   }
   sync() {
     this.#open()
     this.#drain()
+  }
+  // Bar the complete matching set before the first abort listener or
+  // acknowledgement can flush another adapter's buffered call.
+  #bar(matches: (active: Lifetime) => boolean) {
+    const ids: string[] = []
+    for (const [id, active] of this.#active) if (matches(active)) {
+      active.stopAdmission()
+      ids.push(id)
+    }
+    return ids
   }
   #drain() {
     check(!this.#syncing && !this.#deciding, 'REENTRANT_SYNC')
@@ -105,7 +128,18 @@ export class Publisher {
         const chosen = Object.freeze({ platform: subject.platform, stableAccountId: subject.stableAccountId })
         return Object.freeze({ command: c, subject: chosen })
       })
-      for (const w of withdrawals) this.#stopWithdrawal(w)
+      if (withdrawals.length) {
+        const revoked = new Set(withdrawals.map(w => binding(w.command, w.subject)))
+        const pending = this.#bar(active => revoked.has(active.binding))
+        try {
+          for (const w of withdrawals) this.#stopWithdrawal(w)
+        } catch (error) {
+          // A failed prefix leaves the tail unacknowledged. Its grants
+          // were already withdrawn, independently of the local STOP rows.
+          for (const id of pending) this.#interrupt(id)
+          throw error
+        }
+      }
       syncResult(this.#host.synchronize())
       // No host callback during ledger writes. The commit includes every
       // dispute and proof. Only matched, durably verified events can leave.
@@ -210,8 +244,22 @@ export class Publisher {
     const c = recordedCommand(requestId, plan, approval)
     const chosen = freeze({ platform: subject.platform, stableAccountId: subject.stableAccountId })
     requireThat(c.plan.targets.some(t => key(t) === key(chosen)), 'WRONG_SUBJECT')
-    this.#stopReply(() => this.#host.withdraw(c, chosen), 'request')
-    this.#stopWithdrawal({ command: c, subject: chosen })
+    try {
+      // A host may commit and synchronously flush a buffered call
+      // before it returns the withdrawal reply.
+      this.#withdrawing = binding(c, chosen)
+      try { this.#stopReply(() => this.#host.withdraw(c, chosen), 'request') }
+      finally { this.#withdrawing = undefined }
+      this.#stopWithdrawal({ command: c, subject: chosen })
+    } catch (error) {
+      // A lost reply can follow a committed revocation. Interrupt the
+      // original call only. Never invent a durable STOP or acknowledge it.
+      if (!grantRefused(error)) {
+        const match = binding(c, chosen)
+        for (const id of this.#bar(active => active.binding === match)) this.#interrupt(id)
+      }
+      throw error
+    }
   }
   #stopWithdrawal(w: Withdrawal) {
     const c = w.command
@@ -269,6 +317,7 @@ export class Publisher {
     if (mode !== 'VERIFY_ONLY') requireCurrentMedia(o.command, [o.target])
     if (mode !== 'VERIFY_ONLY') checkGuard(this.#store.db, o)
     life.startedStopped = o.state.stopped
+    life.binding = binding(o.command, o.target)
     this.#active.set(targetId, life)
     try {
       this.#calling.run(life, () => {
@@ -308,6 +357,14 @@ export class Publisher {
     const manual = mode === 'HANDOFF'
     const lookup = mode === 'VERIFY_ONLY'
     let pending: Promise<void> | undefined
+    // This is a veto, never a second grant. A synchronous local receipt
+    // can settle or dispute the operation between dispatch and acceptance.
+    const dispatch = (expected: number) => life.dispatch(() => {
+      this.#store.ready(term)
+      requireThat(this.#withdrawing !== life.binding, 'REVOKED')
+      requireThat(one(this.#store.db, 'SELECT 1 FROM targets WHERE id=? AND version=?',
+        targetId, expected), 'VERSION_CONFLICT')
+    })
     const current = (db: DatabaseSync, now: number) => {
       const loaded = original(db, targetId)
       check(loaded.command.payloadDigest === c.payloadDigest, 'CHANGED_COMMAND')
@@ -327,6 +384,7 @@ export class Publisher {
           life.operationId = op.operationId
           return delivery(record, op.operationId)
         })
+        dispatch(version)
         pending = Reflect.apply(lookupOperation, this.#adapter, [d, life.signal])
       } else {
         const bytes = await life.material(this.#media, target, target.steps[t.operations.length]!)
@@ -347,6 +405,7 @@ export class Publisher {
           verifyClaim(db, record, token, manual, !manual)
           return delivery(record, token.op)
         }, { objects: t.objects })
+        dispatch(token.version)
         pending = Reflect.apply(deliver, this.#adapter, [d, bytes, life.signal])
       }
     } catch (error) { errors.push(error) }
@@ -386,13 +445,10 @@ export class Publisher {
     requireThat(!this.#deciding && !this.#syncing, 'CONTROLLER_UNAVAILABLE')
     if (!this.#closing) {
       this.#closing = this.#closed.promise
-      const lives = [...this.#active.values()]
-      // An interrupt may synchronously flush a sibling's pending delivery.
-      // Bar the entire snapshot before any listener or promise hook runs.
-      for (const life of lives) life.stopAdmission()
-      Promise.all(lives.map(l => l.finished.promise)).then(() => this.#store.close())
+      const ids = this.#bar(() => true)
+      Promise.all(ids.map(id => this.#active.get(id)!.finished.promise)).then(() => this.#store.close())
         .then(this.#closed.resolve, this.#closed.reject)
-      for (const id of this.#active.keys()) this.#interrupt(id)
+      for (const id of ids) this.#interrupt(id)
     }
     return this.#closing
   }

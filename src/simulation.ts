@@ -31,7 +31,8 @@ const receiverIndexes = [
   'receiver_pending_rows ON events(pending) WHERE pending=1',
   // Deliberately non-unique. Count duplicate invocations but never choose
   // a winner from multiple hits when the original result is queried.
-  'receiver_operation ON hits(op)'
+  'receiver_operation ON hits(op)',
+  'receiver_event ON hits(event) WHERE event IS NOT NULL'
 ]
 function missingIndex(db: DatabaseSync) {
   // SQLite drops IF NOT EXISTS from the stored CREATE statement. Match
@@ -46,6 +47,13 @@ function decode(row: EventRow) {
   const e = receipt(JSON.parse(row.data))
   check(row.event === e.eventId && row.seal === digest(e), 'DAMAGED_SENDER')
   return e
+}
+
+// A callback may supply an outcome, never redirect the result to a
+// different delivery. Direct responses and lost-response lookup agree.
+function matches(d: Delivery, e: Receipt) {
+  return e.operationId === d.operationId && e.targetId === d.targetId && key(e) === key(d) &&
+    digest(e.action) === digest(d.action) && (!e.object || e.object.contentDigest === d.contentDigest)
 }
 
 /** Independent durable receiver. Every invocation is counted, even a duplicate. */
@@ -113,6 +121,7 @@ export class SimulatedPlatform implements Adapter, Sender {
       ...syncResult(this.#options.result?.(d))
     })
     checkBorrow(signal)
+    check(matches(d, e), 'RESULT_MISMATCH')
     const lost = syncResult(this.#options.lost?.(d)) === true
     checkBorrow(signal)
     this.#store.write(() => {
@@ -149,9 +158,7 @@ export class SimulatedPlatform implements Adapter, Sender {
       const row = one<EventRow>(this.#db, 'SELECT * FROM events WHERE event=?', hit.event)
       check(row, 'LOOKUP_MISMATCH')
       const e = decode(row)
-      check(e.operationId === d.operationId && e.targetId === d.targetId && key(e) === key(d) &&
-        digest(e.action) === digest(d.action) && (!e.object || e.object.contentDigest === d.contentDigest),
-        'LOOKUP_MISMATCH')
+      check(matches(d, e), 'LOOKUP_MISMATCH')
       isolatedChange(this.#db, 'UPDATE events SET pending=1 WHERE event=?', e.eventId)
     }, 'pending')
   }
@@ -161,8 +168,16 @@ export class SimulatedPlatform implements Adapter, Sender {
       all<EventRow>(this.#db, 'SELECT * FROM events WHERE pending=1 ORDER BY rowid').map(decode))
   }
   verify(e: Receipt) {
-    const row = one<EventRow>(this.#db, 'SELECT * FROM events WHERE event=?', e.eventId)
-    return !!row && digest(e) === digest(decode(row))
+    // Older queues may contain a valid envelope for a different hit.
+    // Standalone observations from emit() legitimately have no hit.
+    const rows = all<EventRow & { seq: number | null; op: string; id: string; subject: string; step: string; delivery: string }>(
+      this.#db, `SELECT e.*,h.seq,h.op,h.id,h.subject,h.step,h.data AS delivery FROM events e
+        LEFT JOIN hits h ON h.event=e.event WHERE e.event=? LIMIT 2`, e.eventId)
+    const [row] = rows
+    if (!row || rows.length !== 1 || digest(e) !== digest(decode(row))) return false
+    if (row.seq === null) return true
+    return row.op === e.operationId && row.id === e.targetId && row.subject === key(e) &&
+      row.step === e.action.step && row.step !== 'HANDOFF' && matches(JSON.parse(row.delivery), e)
   }
   acknowledge(e: Receipt) { this.#acknowledge([e]) }
   acknowledgeBatch(events: readonly Receipt[]) { this.#acknowledge(readBatch(events, receipt)) }

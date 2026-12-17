@@ -1,6 +1,6 @@
 # media-publisher-core
 
-**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.7**
+**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.8**
 
 把审阅过的计划拆成独立目标，在本机 SQLite 保存每次提交、撤销、平台回执和恢复依据。重启后能区分已发布、仍在审核、已停止后续步骤和结果未知。内置适配器只模拟本机接收，不连接真实平台。
 
@@ -49,7 +49,7 @@ npm pack
 独立使用时在四个已构建仓库分别运行 `npm pack`，将产出的四个包放在消费项目目录，执行以下命令。三个运行时 peer 均用准确版本，示例无需账号。
 
 ```sh
-npm install ./kongbu0621-media-quality-core-0.1.0-alpha.6.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.6.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.7.tgz
+npm install ./kongbu0621-media-quality-core-0.1.0-alpha.6.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.6.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.8.tgz
 node node_modules/@kongbu0621/media-publisher-core/examples/local.mjs
 ```
 
@@ -118,3 +118,9 @@ export function checkSelections(verifiedCovers) {
 ## alpha.7 升级注意事项
 
 先停止旧进程，成套备份引擎、模拟端和独立进度库，再一起升级。宿主登记时钟下限后，旧版不能继续使用该进度格式。请勿在同一目录混用两版或单独恢复时钟。既有命令仍可查阅和停止，互相矛盾的像素比例或接续证据会阻止相关写动作。详见[迁移说明](docs/DATABASE.md)与[验收记录](docs/ACCEPTANCE.md)。
+
+## alpha.8 接收前复核
+
+模拟适配器拿到材料后，接收端落库前仍可能发生撤回、恢复或争议。控制器按批准命令和账号先封闭同批撤回涉及的所有调用，再逐项中断。适配器在接收前核实执行任期和目标版本。已经接收的动作保留原件，结果未知时继续按原动作核对。
+
+模拟结果必须和实际交付匹配。升级时为接收端 v2 补建事件索引，既有待办也会复核。已结算旧账不会自动更改。曾用自定义模拟结果覆盖动作或目标的使用者，请先核对原始流水与证明。见[端口约定](docs/API.md)和[数据库说明](docs/DATABASE.md)。

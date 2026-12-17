@@ -82,7 +82,9 @@ test('T15 T20 staged part ranges and explicit draft never count as final', async
   let [s] = register(data)
   for (const state of ['UPLOADED', 'UPLOADED', 'UPLOADED', 'UPLOADED', 'DRAFTED', 'PUBLISHED']) {
     const old = s
-    s = (await p.run(s.targetId, s.version)).target
+    const step = p.run(s.targetId, s.version)
+    await assert.doesNotReject(step)
+    s = (await step).target
     assert.equal(s.state, state)
     assert.equal(s.verified, state === 'PUBLISHED')
     await assert.rejects(p.run(old.targetId, old.version), /VERSION_CONFLICT/)

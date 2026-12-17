@@ -212,3 +212,9 @@ node --test test/{grant-batch,controller-wait,object-order,receiver-lookup,media
 ### alpha.7 迁移复验
 
 依次用 alpha.2 至 alpha.6 的独立已构建目录运行 `node test/upgrade.mjs /absolute/path/to/prior`。alpha.5 与 [alpha.6](https://github.com/kongbu0621/media-publisher-core/commit/f85ce19888d1e8f786470ece24f5ab7658ac00a5) 另检查同图像素比冲突。对 alpha.6 再执行 `node test/upgrade-release.mjs /absolute/path/to/alpha.6`，由旧引擎生成账本，当前模拟宿主提供授权。自动与人工两种模式分别验证冲突发生在接续前、接续后、又收到更新拒绝、跨两代及有效对照。
+
+### alpha.8 接收边界复验
+
+[缓冲交付测试](../test/admission-window.test.mjs)用显式等待点控制首次接收，组合自动、人工、查询和撤回确认失败、丢答复、旧任期恢复。另在后继等待时送达前任成功，核实争议保护和独立账号。对照组分别撤回无关目标、提交错误批准。
+
+[结果归属测试](../test/receiver-binding.test.mjs)核对即时响应、旧待办、同一事件的多条接收记录和索引迁移。用构建后的 alpha.7 仓库运行 `node test/upgrade.mjs <旧引擎目录>`，旧版分别在接收端、来源和宿主留下单份错配结果。每组重开两次，核对未确认的原件、接收数及零错误证明。原有接收前后强杀恢复仍执行。
