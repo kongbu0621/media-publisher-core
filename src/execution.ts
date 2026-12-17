@@ -3,6 +3,7 @@ import { ResourceScope } from '@kongbu0621/async-resource-scope'
 import { digest, evaluate } from '@kongbu0621/media-platform-specs'
 import { content, currentMedia, freeze, Refusal, requireThat, settlement as nativeSettlement, syncResult } from './contract.js'
 import type { Action, Command, FileRef, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
+import { readBatch } from './ports.js'
 import type { Claim, Original } from './ledger.js'
 
 // Each borrowed signal identifies one controller. A wait is visible only
@@ -10,7 +11,20 @@ import type { Claim, Original } from './ledger.js'
 // Nested simulation callbacks use this same signal before any async wrapping.
 type CloseWaits = Set<{ target: CloseWaits }>
 const controllers = new WeakMap<object, CloseWaits>()
-type Borrower = { readonly owner: CloseWaits; stopped: boolean; check?: () => void }
+type Port = 'perform' | 'handoff' | 'lookup'
+interface Dispatch {
+  port: Port
+  delivery: Delivery
+  active: Map<string, AbortSignal>
+  hashes: readonly string[]
+  taken: boolean
+  confirm: () => void
+}
+type Borrower = { readonly owner: CloseWaits; stopped: boolean; check?: () => void; dispatch?: Dispatch }
+// Forwarders may copy the delivery. Keep only live operations of this
+// adapter, without turning an earlier submission into a permanent block
+// on a later authorized lookup of that operation.
+const signals = new WeakMap<Adapter, Map<string, AbortSignal>>()
 const borrowers = new WeakMap<AbortSignal, Borrower>()
 
 // Admission stops before the phase scheduler can dispatch an interrupt.
@@ -19,6 +33,43 @@ export function checkBorrow(signal: AbortSignal) {
   signal.throwIfAborted()
   if (borrowers.get(signal)?.stopped) throw new DOMException('This operation was aborted', 'AbortError')
   borrowers.get(signal)?.check?.()
+}
+
+// Reserve before the first simulation hook, including a recursively
+// forwarded call. An independent simulator invocation has no controller.
+// Once reserved, even an offline or denied attempt cannot borrow it again.
+export function receive(adapter: Adapter, signal: AbortSignal, port: Port, input: Delivery) {
+  checkBorrow(signal)
+  const owner = signals.get(adapter)?.get(input.operationId)
+  requireThat(!owner || owner === signal, 'DELIVERY_MISMATCH')
+  const borrower = borrowers.get(signal)
+  const call = borrower?.dispatch
+  if (borrower) {
+    requireThat(call && !call.taken, 'RECEIVER_REPLAY')
+    call.taken = true
+    requireThat(call.port === port && (input === call.delivery || digest(input) === digest(call.delivery)),
+      'DELIVERY_MISMATCH')
+  }
+  return {
+    // Use the frozen original even when a wrapper provided an equal copy.
+    delivery: call?.delivery ?? input,
+    accept(bytes: readonly Uint8Array[] = []) {
+      checkBorrow(signal)
+      if (!call) return bytes
+      // The receiver owns this snapshot. A last clock or identity callback
+      // can still change the adapter buffer while we revalidate authority.
+      const snapshot = readBatch(bytes, part => {
+        requireThat(part instanceof Uint8Array, 'MEDIA_CHANGED')
+        return new Uint8Array(part)
+      })
+      requireThat(snapshot.length === call.hashes.length &&
+        snapshot.every((part, i) => createHash('sha256').update(part).digest('hex') === call.hashes[i]), 'MEDIA_CHANGED')
+      // Reading a borrowed array can itself synchronously start shutdown.
+      checkBorrow(signal)
+      call.confirm()
+      return snapshot
+    }
+  }
 }
 
 function circular(owner: CloseWaits, target: CloseWaits): boolean {
@@ -124,7 +175,15 @@ export class Lifetime {
   // A dispatch may sit in an adapter buffer after the final decision.
   // Its original command and subject remain the unit of withdrawal.
   binding = ''
-  dispatch(check: () => void) { this.#borrower.check = check }
+  readonly #hashes: string[] = []
+  dispatch(adapter: Adapter, port: Port, delivery: Delivery, check: () => void, confirm: () => void) {
+    const active = signals.get(adapter) ?? new Map<string, AbortSignal>()
+    requireThat(!active.has(delivery.operationId), 'ALREADY_ACTIVE')
+    this.#borrower.check = check
+    this.#borrower.dispatch = { port, delivery, active, hashes: this.#hashes, taken: false, confirm }
+    active.set(delivery.operationId, this.signal)
+    signals.set(adapter, active)
+  }
   get dispatched() { return this.#borrower.check !== undefined }
   operationId: string | null = null
   claim?: Claim
@@ -152,6 +211,8 @@ export class Lifetime {
   // Indirect waits hidden inside external promises remain the port's responsibility.
   settlement<T>(value: T) { return settlement(value, this.signal) }
   finish() {
+    const call = this.#borrower.dispatch
+    if (call) call.active.delete(call.delivery.operationId)
     borrowers.delete(this.signal)
     this.finished.resolve()
   }
@@ -182,8 +243,10 @@ export class Lifetime {
         createHash('sha256').update(data).digest('hex') === file.sha256, 'MEDIA_CHANGED')
       // Share only the already isolated whole-object snapshot. A part
       // receives its own backing store, with no access to adjacent bytes.
-      bytes.push(a.slot && (a.offset || a.length !== data.length)
-        ? new Uint8Array(data.subarray(a.offset, a.offset + a.length)) : data)
+      const part = a.slot && (a.offset || a.length !== data.length)
+        ? new Uint8Array(data.subarray(a.offset, a.offset + a.length)) : data
+      this.#hashes.push(part === data ? file.sha256 : createHash('sha256').update(part).digest('hex'))
+      bytes.push(part)
     }
     return bytes
   }

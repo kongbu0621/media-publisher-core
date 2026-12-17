@@ -72,14 +72,16 @@ for (const point of ['DELIVER', 'DISPLAY', 'LOOKUP']) {
         if (fault === 'object') a = (await p.run(a.targetId, 0)).target
         if (point === 'LOOKUP') await assert.rejects(p.run(a.targetId, 0), /RESPONSE_LOST/)
         const before = adapter.hits()
-        let queries = 0
-        adapter.lookup = async () => { queries++ }
+        // Test dispatch separately. A later receiver veto must not hide a
+        // leaked invocation even when both checks would give the same error.
+        let calls = 0
+        adapter.lookup = adapter.perform = adapter.handoff = async () => { calls++ }
         const run = point === 'LOOKUP' ? p.reconcile(a.targetId) :
           point === 'DISPLAY' ? p.beginHandoff(a.targetId, 0) : p.run(a.targetId, a.version)
         const expected = point === 'LOOKUP' && fault === 'evidence' ? /QUERY_UNAVAILABLE/ : reason
         await assert.rejects(run, expected, fault)
         assert.equal(count(), 1, fault)
-        assert.equal(queries, 0, fault)
+        assert.equal(calls, 0, fault)
         assert.deepEqual(adapter.hits(), before, fault)
         const state = p.target(a.targetId)
         assert.equal(state.state, point === 'DISPLAY' ? 'HANDOFF' : 'UNKNOWN', fault)
@@ -162,7 +164,10 @@ test('T38 T45 supervisor latency counts towards expiry, nonces never repeat', as
     apply(reply)
     if (q.point === 'DELIVER') late = true
   })
+  let calls = 0
+  adapter.perform = async () => { calls++ }
   await assert.rejects(p.run(a.targetId, 0), /EXPIRED_APPROVAL/)
+  assert.equal(calls, 0)
   assert.equal(now, 1000)
   assert.equal(adapter.hits().length, 0)
 })
@@ -189,7 +194,11 @@ for (const first of [1, 2]) {
       apply(reply)
       if (q.point === 'DELIVER' && q.subjects[0].platform === 'alpha') now = 120
     })
+    let calls = 0
+    adapter.perform = async () => { calls++ }
     await assert.rejects(p.run(a.targetId, cover.version), /EXPIRED_OBJECT/)
+    assert.equal(calls, 0)
+    delete adapter.perform
     assert.equal(p.target(a.targetId).state, 'UNKNOWN')
     assert.deepEqual(p.target(a.targetId).objects, cover.objects)
     assert.equal((await p.run(b.targetId, 0)).target.verified, true)

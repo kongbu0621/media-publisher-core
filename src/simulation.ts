@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
-import { freeze, key, syncResult } from './contract.js'
+import { content, freeze, key, syncResult } from './contract.js'
 import type { PlannedTarget } from './contract.js'
 import { receipt, type Receipt } from './events.js'
-import { checkBorrow, revision, settlement, type Adapter, type Delivery } from './execution.js'
+import { checkBorrow, receive, revision, settlement, type Adapter, type Delivery } from './execution.js'
 import { bindReceiver } from './host.js'
 import { readBatch, type Sender } from './ports.js'
 import { SimulationStore } from './queue.js'
@@ -85,7 +85,7 @@ export class SimulatedPlatform implements Adapter, Sender {
   }
   #record(e: Receipt, pending: boolean) {
     isolatedChange(this.#db, 'INSERT INTO events VALUES(?,?,?,?)', e.eventId, JSON.stringify(e), digest(e), Number(pending))
-    check(syncResult(this.verify(e)) === true)
+    check(this.#bound(e))
   }
   emit(raw: Receipt) { this.emitBatch([raw]) }
   /** Enqueue a burst in one witnessed transaction. Never call perform again. */
@@ -101,12 +101,15 @@ export class SimulatedPlatform implements Adapter, Sender {
       d.operationId, d.targetId, key(d), d.action.step, event, JSON.stringify(d))
   }
   async handoff(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
-    checkBorrow(signal)
+    const attempt = receive(this, signal, 'handoff', d)
+    d = attempt.delivery
+    const snapshot = attempt.accept(bytes)
     this.#store.write(() => this.#hit(d, null))
-    await settlement(this.#options.accepted?.(d, bytes, signal), signal)
+    await settlement(this.#options.accepted?.(d, snapshot, signal), signal)
   }
   async perform(d: Delivery, bytes: readonly Uint8Array[], signal: AbortSignal) {
-    checkBorrow(signal)
+    const attempt = receive(this, signal, 'perform', d)
+    d = attempt.delivery
     check(!syncResult(this.#options.offline?.()), 'OFFLINE')
     checkBorrow(signal)
     const { platform, stableAccountId, targetId, operationId, action, contentDigest } = d
@@ -123,18 +126,19 @@ export class SimulatedPlatform implements Adapter, Sender {
     checkBorrow(signal)
     check(matches(d, e), 'RESULT_MISMATCH')
     const lost = syncResult(this.#options.lost?.(d)) === true
-    checkBorrow(signal)
+    const snapshot = attempt.accept(bytes)
     this.#store.write(() => {
       this.#hit(d, e.eventId)
       this.#record(e, !lost)
     }, 'pending')
-    await settlement(this.#options.accepted?.(d, bytes, signal), signal)
+    await settlement(this.#options.accepted?.(d, snapshot, signal), signal)
     if (lost) throw Error('RESPONSE_LOST')
   }
   async lookup(d: Delivery, signal: AbortSignal) {
-    checkBorrow(signal)
+    const attempt = receive(this, signal, 'lookup', d)
+    d = attempt.delivery
     check(!syncResult(this.#options.offline?.()), 'OFFLINE')
-    checkBorrow(signal)
+    attempt.accept()
     // A receipt may be independently valid yet belong to another subject.
     // Follow the original hit and check the full correlation before making
     // anything pending, under the same writer as the queue seal.
@@ -168,6 +172,12 @@ export class SimulatedPlatform implements Adapter, Sender {
       all<EventRow>(this.#db, 'SELECT * FROM events WHERE pending=1 ORDER BY rowid').map(decode))
   }
   verify(e: Receipt) {
+    // Separate recording a fact from using it as proof. Distinct receipt
+    // IDs can still be two invocations of one operation on a prior build.
+    return this.#bound(e) && !one(this.#db,
+      'SELECT 1 FROM hits WHERE op=? LIMIT 1 OFFSET 1', e.operationId)
+  }
+  #bound(e: Receipt) {
     // Older queues may contain a valid envelope for a different hit.
     // Standalone observations from emit() legitimately have no hit.
     const rows = all<EventRow & { seq: number | null; op: string; id: string; subject: string; step: string; delivery: string }>(
@@ -176,8 +186,10 @@ export class SimulatedPlatform implements Adapter, Sender {
     const [row] = rows
     if (!row || rows.length !== 1 || digest(e) !== digest(decode(row))) return false
     if (row.seq === null) return true
+    const sent = JSON.parse(row.delivery) as Delivery
     return row.op === e.operationId && row.id === e.targetId && row.subject === key(e) &&
-      row.step === e.action.step && row.step !== 'HANDOFF' && matches(JSON.parse(row.delivery), e)
+      row.step === e.action.step && row.step !== 'HANDOFF' && matches(sent, e) &&
+      sent.contentDigest === content(sent.target, sent.action)
   }
   acknowledge(e: Receipt) { this.#acknowledge([e]) }
   acknowledgeBatch(events: readonly Receipt[]) { this.#acknowledge(readBatch(events, receipt)) }

@@ -12,7 +12,7 @@ import {
 } from './ledger.js'
 import type { Claim, ManualReport, Original, TargetState, TargetView } from './ledger.js'
 import { requireCurrentMedia, delivery, Lifetime, objectsValid } from './execution.js'
-import type { Adapter, Media } from './execution.js'
+import type { Adapter, Delivery, Media } from './execution.js'
 import { observeBatch, receipt } from './events.js'
 import { readBatch, type Checkpoint, type Host, type Withdrawal } from './ports.js'
 import { change, check, one, scopedChange, transaction } from './sqlite.js'
@@ -174,9 +174,15 @@ export class Publisher {
   #decide<T>(term: string, point: Checkpoint, c: Command, selected: readonly PlannedTarget[],
     work: (db: DatabaseSync, now: number) => T, options: DecisionOptions<T> = {}): T {
     this.#open()
+    return this.#guardDecision(() => decide(this.#host, this.#store, this.#adapter, term, point, c, selected, work, options))
+  }
+  // A stop acknowledgement can flush an unrelated buffered receiver.
+  // Preserve the outer guard while checking that existing dispatch.
+  #guardDecision<T>(work: () => T) {
+    const prior = this.#deciding
     this.#deciding = true
-    try { return decide(this.#host, this.#store, this.#adapter, term, point, c, selected, work, options) }
-    finally { this.#deciding = false }
+    try { return work() }
+    finally { this.#deciding = prior }
   }
 
   confirm(requestId: string, plan: Plan, approval: Approval) {
@@ -359,12 +365,23 @@ export class Publisher {
     let pending: Promise<void> | undefined
     // This is a veto, never a second grant. A synchronous local receipt
     // can settle or dispute the operation between dispatch and acceptance.
-    const dispatch = (expected: number) => life.dispatch(() => {
-      this.#store.ready(term)
-      requireThat(this.#withdrawing !== life.binding, 'REVOKED')
-      requireThat(one(this.#store.db, 'SELECT 1 FROM targets WHERE id=? AND version=?',
-        targetId, expected), 'VERSION_CONFLICT')
-    })
+    const dispatch = (expected: number, verify: (db: DatabaseSync, now: number) => Delivery) => {
+      const point = lookup ? 'LOOKUP' : manual ? 'DISPLAY' : 'DELIVER'
+      const options = lookup ? {} : { objects: t.objects }
+      // Only replay the terminal read. Never repeat registration, claim,
+      // permit, handoff intent or the adapter call itself.
+      const validate = () => this.#guardDecision(() =>
+        decide(this.#host, this.#store, this.#adapter, term, point, c, [target], verify, options))
+      this.#open()
+      const d = validate()
+      life.dispatch(this.#adapter, lookup ? 'lookup' : manual ? 'handoff' : 'perform', d, () => {
+        this.#store.ready(term)
+        requireThat(this.#withdrawing !== life.binding, 'REVOKED')
+        requireThat(one(this.#store.db, 'SELECT 1 FROM targets WHERE id=? AND version=?',
+          targetId, expected), 'VERSION_CONFLICT')
+      }, validate)
+      return d
+    }
     const current = (db: DatabaseSync, now: number) => {
       const loaded = original(db, targetId)
       check(loaded.command.payloadDigest === c.payloadDigest, 'CHANGED_COMMAND')
@@ -376,7 +393,7 @@ export class Publisher {
         // Resolving a method can itself run a local accessor. Resolve it
         // before the final checks, then call exactly that method.
         const lookupOperation = this.#adapter.lookup
-        const d = this.#decide(term, 'LOOKUP', c, [target], (db, now) => {
+        const d = dispatch(version, (db, now) => {
           const record = current(db, now)
           expect(record.state, version)
           const op = issued(record.state)
@@ -384,7 +401,6 @@ export class Publisher {
           life.operationId = op.operationId
           return delivery(record, op.operationId)
         })
-        dispatch(version)
         pending = Reflect.apply(lookupOperation, this.#adapter, [d, life.signal])
       } else {
         const bytes = await life.material(this.#media, target, target.steps[t.operations.length]!)
@@ -400,12 +416,11 @@ export class Publisher {
         await life.settlement(this.#checkpoint?.(manual ? 'HANDOFF' : 'PERMITTED', targetId))
         life.signal.throwIfAborted()
         const deliver = manual ? this.#adapter.handoff : this.#adapter.perform
-        const d = this.#decide(term, manual ? 'DISPLAY' : 'DELIVER', c, [target], (db, now) => {
+        const d = dispatch(token.version, (db, now) => {
           const record = current(db, now)
           verifyClaim(db, record, token, manual, !manual)
           return delivery(record, token.op)
-        }, { objects: t.objects })
-        dispatch(token.version)
+        })
         pending = Reflect.apply(deliver, this.#adapter, [d, bytes, life.signal])
       }
     } catch (error) { errors.push(error) }

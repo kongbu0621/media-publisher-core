@@ -118,12 +118,15 @@ for (const method of ['perform', 'handoff']) {
 
 for (const timing of ['during request', 'sync failure', 'unrelated', 'refused', 'recovery failure']) {
   test('T09 T42 T43 buffered independent decisions ' + timing, async t => {
-    const { p, host, adapter, db } = rig(t)
+    let offline = 0
+    const { p, host, adapter, db } = rig(t, { platform: { offline: () => { offline++; return false } } })
     const args = grant(host)
     const [a, b] = p.confirm(...args).targets
     const waiting = buffer(adapter, 'perform')
     const task = p.run(a.targetId, 0)
     const { flush, signal } = await waiting
+    // An early veto must run before simulator callbacks, even when a
+    // second host check would independently reject the delivery.
     let interrupted
     if (timing === 'during request') {
       const withdraw = host.withdraw.bind(host)
@@ -153,6 +156,7 @@ for (const timing of ['during request', 'sync failure', 'unrelated', 'refused', 
     p.recover()
     if (timing === 'recovery failure') assert.equal(interrupted, true)
     const valid = timing === 'unrelated' || timing === 'refused'
+    assert.equal(offline, Number(valid))
     assert.equal(adapter.hits().length, Number(valid))
     assert.equal(result.status, valid ? 'fulfilled' : 'rejected')
     assert.equal(p.target(a.targetId).verified, valid)

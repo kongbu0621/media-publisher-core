@@ -1,4 +1,4 @@
-// Exercise a real alpha.2 through alpha.7 database, without reproducing its schema in the test.
+// Exercise a real alpha.2 through alpha.8 database, without reproducing its schema in the test.
 // Usage: node test/upgrade.mjs /path/to/built/prior
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -18,7 +18,8 @@ const version = JSON.parse(readFileSync(join(prior,'package.json'))).version
 const legacy = version === '0.1.0-alpha.2'
 const renumbered = version === '0.1.0-alpha.4'
 const aspect = version === '0.1.0-alpha.5' || version === '0.1.0-alpha.6'
-assert.ok(legacy || version === '0.1.0-alpha.3' || renumbered || aspect || version === '0.1.0-alpha.7')
+const modern = version === '0.1.0-alpha.7' || version === '0.1.0-alpha.8'
+assert.ok(legacy || version === '0.1.0-alpha.3' || renumbered || aspect || modern)
 const epoch = randomUUID()
 function worker(root, dir, mode) {
   const r = spawnSync(process.execPath, [join(root, 'test/worker.mjs'), dir, mode, epoch], {encoding:'utf8'})
@@ -78,7 +79,7 @@ for (const mode of ['received', 'before']) {
 // for the same single-image cover. History must remain readable and stoppable.
 // Alpha.5 and alpha.6 accepted conflicting measured pixel ratios when
 // neither report provided display dimensions.
-if (!legacy && version !== '0.1.0-alpha.7') {
+if (!legacy && !modern) {
   const directory = mkdtempSync(join(tmpdir(), 'coverage-upgrade-'))
   try {
     const priorModule = name => import(pathToFileURL(join(prior, 'dist', name + '.js')))
@@ -150,19 +151,28 @@ if (!legacy && version !== '0.1.0-alpha.7') {
 // alpha.7 could persist a result supplied by the simulation hook for an
 // unrelated operation. Exercise actual old writers at all three boundaries.
 // The new reader must preserve the only pending copy and refuse a false proof.
-if (version === '0.1.0-alpha.7') {
+if (modern) {
   const { rig, event } = await import(pathToFileURL(join(prior, 'test/support.mjs')))
+  const repeated = version === '0.1.0-alpha.8'
   for (const owner of ['receiver', 'source', 'host']) {
     const clean = []
     let crossed
     const opts = { clock: () => 100, current: nonce => ({ nonce, active: true, epoch }) }
     const r = rig({ after: f => clean.unshift(f) }, {
-      host: opts, platform: { result: () => crossed ?? {}, lost: () => !crossed }
+      host: opts, platform: repeated ? { result: () => ({ workId: 'same' }) }
+        : { result: () => crossed ?? {}, lost: () => !crossed }
     })
     try {
       const [a, b] = r.register()
-      await assert.rejects(r.p.run(a.targetId, 0), /RESPONSE_LOST/)
-      crossed = event(r.p.target(a.targetId))
+      if (repeated) {
+        // A buggy buffer forwarded one dispatch twice. Both old hits share
+        // an operation and work ID but have their own event IDs.
+        const receive = r.adapter.perform.bind(r.adapter)
+        r.adapter.perform = async (...args) => { await receive(...args); await receive(...args) }
+      } else {
+        await assert.rejects(r.p.run(a.targetId, 0), /RESPONSE_LOST/)
+        crossed = event(r.p.target(a.targetId))
+      }
       if (owner === 'receiver') r.host.synchronize = () => { throw Error('interrupted') }
       if (owner === 'source')
         r.db('CREATE TRIGGER pause BEFORE INSERT ON inbox BEGIN SELECT RAISE(IGNORE); END;', 'host')
@@ -173,10 +183,16 @@ if (version === '0.1.0-alpha.7') {
       await assert.rejects(r.p.run(b.targetId, 0), /interrupted|WRITE_NOT_CONFIRMED/)
       if (owner === 'source') r.db('DROP TRIGGER pause', 'host')
       const pending = () => [
-        r.db('SELECT event FROM events WHERE pending=1', 'receiver'),
-        r.db('SELECT event FROM inbox', 'source'), r.db('SELECT event FROM inbox', 'host')
+        r.db('SELECT event FROM events WHERE pending=1 ORDER BY rowid', 'receiver'),
+        r.db('SELECT event FROM inbox ORDER BY rowid', 'source'), r.db('SELECT event FROM inbox ORDER BY rowid', 'host')
       ].map(rows => rows.map(x => x.event))
-      const expected = ['receiver', 'source', 'host'].map(role => owner === role ? [crossed.eventId] : [])
+      const events = repeated ? r.db('SELECT event FROM hits ORDER BY seq', 'receiver').map(x => x.event)
+        : [crossed.eventId]
+      if (repeated) {
+        assert.equal(new Set(events).size, 2)
+        assert.equal(new Set(r.adapter.hits().map(x => x.operationId)).size, 1)
+      }
+      const expected = ['receiver', 'source', 'host'].map(role => owner === role ? events : [])
       assert.deepEqual(pending(), expected)
       await clean.shift()()
       for (let i = 0; i < 2; i++) {
@@ -191,7 +207,7 @@ if (version === '0.1.0-alpha.7') {
           assert.equal(r.db('SELECT * FROM proofs').length, 0)
         } finally { await p.close(); host.close(); adapter.close() }
       }
-      console.log(version, '→ current, blocked crossed result at', owner, 'through two restarts')
+      console.log(version, '→ current, blocked', repeated ? 'duplicate operation' : 'crossed result', 'at', owner, 'through two restarts')
     } finally { for (const finish of clean) await finish() }
   }
 }

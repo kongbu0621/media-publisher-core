@@ -218,3 +218,7 @@ node --test test/{grant-batch,controller-wait,object-order,receiver-lookup,media
 [缓冲交付测试](../test/admission-window.test.mjs)用显式等待点控制首次接收，组合自动、人工、查询和撤回确认失败、丢答复、旧任期恢复。另在后继等待时送达前任成功，核实争议保护和独立账号。对照组分别撤回无关目标、提交错误批准。
 
 [结果归属测试](../test/receiver-binding.test.mjs)核对即时响应、旧待办、同一事件的多条接收记录和索引迁移。用构建后的 alpha.7 仓库运行 `node test/upgrade.mjs <旧引擎目录>`，旧版分别在接收端、来源和宿主留下单份错配结果。每组重开两次，核对未确认的原件、接收数及零错误证明。原有接收前后强杀恢复仍执行。
+
+### alpha.9 接收边界复验
+
+分别运行 `node --test test/receiver-final.test.mjs test/receiver-once.test.mjs` 及 `node test/upgrade.mjs <已构建的旧引擎目录>`。前者对照接收前后可见的授权、原动作、字节和数据库记录。后者支持 alpha.2 至 alpha.8 的真实旧进程。alpha.8 还会把同一调用实际交付两次，在接收端、来源、宿主分别保留旧待办，再用新版重启两次检查原件和证明。
