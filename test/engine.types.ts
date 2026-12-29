@@ -19,6 +19,9 @@ const plan = createPlan(input)
 const approval = approvalFor('req', 'approval', plan, 0, 200, 'me', 'ref')
 host.approve(plan, approval)
 const t: TargetView = p.confirm('req', plan, approval).targets[0]!
+const checked: void = p.assertRequestIndex(['req'] as const)
+// @ts-expect-error index checks take request IDs, not target views
+p.assertRequestIndex([t])
 const r: Receipt = t.observations[0]!
 void p.reconcile(t.targetId)
 void p.run(t.targetId, t.version)

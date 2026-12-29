@@ -188,6 +188,24 @@ export class Publisher {
     const db = this.#store.db
     return transaction(db, () => batch(db, requestId), true)
   }
+  // For controllers that own the entire deployment. Check the exact set
+  // without exposing any missing IDs. Includes withdrawals without a batch.
+  assertRequestIndex(requestIds: readonly string[]): void {
+    this.#open()
+    this.#guardDecision(() => {
+      requireThat(Array.isArray(requestIds), 'REQUEST_INDEX_MISMATCH')
+      const ids = copy(requestIds)
+      const expected = new Set(ids)
+      requireThat(expected.size === ids.length, 'REQUEST_INDEX_MISMATCH')
+      for (const request of ids) access(this.#host, request, 'READ')
+      const db = this.#store.db
+      transaction(db, () => {
+        for (const row of db.prepare('SELECT request FROM commands').iterate())
+          requireThat(typeof row.request === 'string' && expected.delete(row.request), 'REQUEST_INDEX_MISMATCH')
+        requireThat(!expected.size, 'REQUEST_INDEX_MISMATCH')
+      }, true)
+    })
+  }
   #load(targetId: string, purpose: 'READ' | 'STOP' | 'REPORT' = 'READ') {
     const o = original(this.#store.db, targetId)
     this.#access(o.command.requestId, purpose)

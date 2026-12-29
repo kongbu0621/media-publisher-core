@@ -1,4 +1,4 @@
-// Exercise a real alpha.2 through alpha.12 database, without reproducing its schema in the test.
+// Exercise a real alpha.2 through alpha.13 database, without reproducing its schema in the test.
 // Usage: node test/upgrade.mjs /path/to/built/prior
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -18,7 +18,8 @@ const version = JSON.parse(readFileSync(join(prior,'package.json'))).version
 const legacy = version === '0.1.0-alpha.2'
 const renumbered = version === '0.1.0-alpha.4'
 const aspect = version === '0.1.0-alpha.5' || version === '0.1.0-alpha.6'
-const paired = version === '0.1.0-alpha.12'
+const bound = version === '0.1.0-alpha.13'
+const paired = bound || version === '0.1.0-alpha.12'
 const modern = paired || ['0.1.0-alpha.7', '0.1.0-alpha.8', '0.1.0-alpha.9', '0.1.0-alpha.10', '0.1.0-alpha.11'].includes(version)
 assert.ok(legacy || version === '0.1.0-alpha.3' || renumbered || aspect || modern)
 const epoch = randomUUID()
@@ -34,7 +35,7 @@ function migration(dir) {
   return manifests.get(dir)
 }
 function worker(root, dir, mode) {
-  const r = spawnSync(process.execPath, [join(root, 'test/worker.mjs'), dir, mode, epoch, ...(root === prior ? [] : [migration(dir).legacyExecutionId, JSON.stringify(migration(dir).legacyCustody)])], {encoding:'utf8'})
+  const r = spawnSync(process.execPath, [join(root, 'test/worker.mjs'), dir, mode, epoch, ...(root === prior || bound ? [] : [migration(dir).legacyExecutionId, JSON.stringify(migration(dir).legacyCustody)])], {encoding:'utf8'})
   assert.ifError(r.error)
   if (root === prior) assert.equal(r.signal, 'SIGKILL', r.stderr)
   else {
@@ -84,6 +85,9 @@ for (const mode of ['received', 'before']) {
         }
       } finally { rmSync(copy, { recursive: true, force: true }) }
       console.log(version, mode, 'relocated copy refused, original unchanged')
+    }
+    if (paired && !bound) {
+      const verified = migration(directory)
       const probe = new SimulatedPlatform(directory)
       for (const role of ['absent','source','receiver']) {
         const options = role === 'absent' ? {} : { legacyCustody: { ...verified.legacyCustody, [role]:'wrong' } }
@@ -104,12 +108,13 @@ for (const mode of ['received', 'before']) {
       assert.deepEqual(worker(here, directory, 'resolve'), ['PUBLISHED', 'PUBLISHED'])
     }
     const adapter = new SimulatedPlatform(directory)
-    const host = new SimulatedHost(directory, adapter, {...migration(directory), clock: () => 100, current: nonce => ({nonce, epoch, active: true})})
+    const host = new SimulatedHost(directory, adapter, {...(bound ? {} : migration(directory)), clock: () => 100, current: nonce => ({nonce, epoch, active: true})})
     const old = inspect(directory, 'demo', host)
     assert.equal(old.verified, mode === 'received' ? 2 : 1)
     const p = new Publisher({directory, adapter, host, media})
     try {
       p.recover()
+      p.assertRequestIndex(['demo'])
       const {command: {plan,approval}} = JSON.parse(sql(directory, 'SELECT data FROM commands')[0].data)
       if (legacy) assert.throws(() => host.approve(plan,approval), /UNAPPROVABLE_PLAN/)
       else host.approve(plan, approval)
