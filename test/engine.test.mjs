@@ -1,9 +1,25 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { input, asset } from '../examples/local.mjs'
+import { plan as preview } from '../dist/index.js'
 import { approvalFor, createPlan, Publisher } from '../dist/engine.js'
 import { SimulatedHost } from '../dist/simulation.js'
 import { event, follow, grant, rig, withRemoteDraft } from './support.mjs'
+
+test('T01 T03 local text preview can omit visibility but delivery requires an immediate choice', () => {
+  const data = input()
+  data.targets.length = 1
+  const { profile, capabilities, fields, cover } = data.targets[0]
+  delete fields.visibility
+  const card = preview({ ...data, targets: [{ profile, capabilities, fields, cover }] }).targets[0]
+  assert.equal(card.decision.state, 'ALLOW')
+  assert.equal(Object.hasOwn(card.fields, 'visibility'), false)
+  assert.throws(() => createPlan(data), /INVALID_ID/)
+  fields.visibility = 'private'
+  assert.equal(createPlan(data).state, 'READY')
+  fields.scheduleAt = 800
+  assert.throws(() => createPlan(data), /UNKNOWN_FIELD/)
+})
 
 test('T01 T02 T03 T04 T18 T19 T26 T31 canonical plan and strict media evidence', t => {
   const { host, p, adapter } = rig(t)

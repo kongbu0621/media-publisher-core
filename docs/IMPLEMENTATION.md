@@ -9,6 +9,8 @@
 
 ## 正式代码验证
 
+α17 与 Quality α8、Specs α9 和 Scope 0.1.0 联测。先用[声明测试](../test/engine.types.ts)验证预演字段可选、正式目标必须选定可见范围、预先构造的含定时字段对象也会报错。再用[运行时对照](../test/engine.test.mjs)对同一目标分别执行根入口预演、正式建计划和无效入参检查。升级脚本增加 α16，按接收前后两种中断分别复验原位恢复与异路径拒绝。
+
 α16 依赖 Quality α7、Specs α8 和 Scope 0.1.0。先用[争议归属测试](../test/recheck.test.mjs)让旧目标的迟到成功回执与先前否定冲突。分别建立直接提交、分步执行和人工交接的后继目标，对比在线视图、`inspect` 与重开结果。再用[接续链测试](../test/lineage.test.mjs)区分只有领取意图、已有许可、已登记交接三个中断位置。测试实际 `lookupScope` 与显示入口是否一致，并确认无新增接收。用 `node test/upgrade.mjs 旧仓目录` 检查 α15 接收前后中断的原位恢复。
 
 α15 先在独立目录构建 α14 `56c9351` 及其配套的 Specs α6 `3512d41`，在另一目录构建当前版及 Specs α7。运行 `npm test`、`npm run test:pack` 和 `npm run test:mutations`。按[建稿测试](../test/draft-capability.test.mjs)检查预演、开关错配、缺证、明令禁止、上传后到期和不触发最终提交。

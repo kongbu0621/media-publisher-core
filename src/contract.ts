@@ -37,6 +37,8 @@ export interface Continuation {
   reuse: readonly RemoteObject[]
 }
 export interface Destination extends Target {
+  /** Delivery is immediate and requires an explicit visibility choice. */
+  fields: Target['fields'] & { visibility: string; scheduleAt?: never }
   mode: Mode
   /** Per-file byte ranges in delivery order. An empty list means whole-file upload. */
   parts?: readonly (readonly number[])[]

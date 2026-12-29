@@ -1,5 +1,13 @@
 # P0b-R 验收记录
 
+## α17 正式计划字段与升级
+
+2026-12-30 在 Linux、Node.js 24.24.0 的独立副本中与 Quality α8 `4b541bb`、Specs α9 `4674e20`、Scope 0.1.0 联测。`npm test` 通过 891 项及声明检查。`npm run test:pack` 离线安装、消费端类型、预演和恢复均通过。
+
+- **字段一致性**　α16 类型允许省略 `visibility` 或带入 `scheduleAt`，正式建计划会分别抛出 `INVALID_ID` 和 `UNKNOWN_FIELD`。α17 的 [TypeScript 正反例](../test/engine.types.ts) 和[运行时对照](../test/engine.test.mjs)验证了这个差异。有效的立即提交可建计划，预演保留可选字段。
+- **数据库**　[升级脚本](../test/upgrade.mjs)分别使用 α12 到 α16 的五份构建。接收前和接收后中断，均拒绝异路径副本，原库可恢复。两种场景最终接收次数分别为 1、2，没有重复提交。
+- **执行回归**　`npm run test:matrix` 通过 1,227 种执行顺序。`npm run test:mutations` 检出全部 259 个运行时变异。声明层的约束由独立类型检查覆盖。
+
 ## α16 查询入口与接续争议
 
 2026-12-30 在 Linux、Node.js 24.24.0、Quality α7 `6207c80` 和 Specs α8 `f060997` 的隔离源码副本运行。`npm test` 通过 890 项，失败、取消、跳过均为零。`npm run test:pack` 离线安装、调用方类型、预演和恢复通过。

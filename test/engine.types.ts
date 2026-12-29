@@ -1,9 +1,17 @@
 import {
-  Publisher, createPlan, approvalFor, type PlanInput, type Receipt,
+  Publisher, createPlan, approvalFor, type Destination, type PlanInput, type Receipt,
   type Media, type Options, type TargetView, type Sender, type Reply, type Challenge
 } from '@kongbu0621/media-publisher-core/engine'
 import { SimulatedHost, SimulatedPlatform } from '@kongbu0621/media-publisher-core/simulation'
-import type { Preview } from '@kongbu0621/media-publisher-core'
+import type { Preview, Target } from '@kongbu0621/media-publisher-core'
+const text = { title: '北碚' }
+const previewFields: Target['fields'] = text
+const immediate: Destination['fields'] = { ...text, visibility: 'private' }
+// @ts-expect-error a delivery target must choose visibility explicitly
+const missingVisibility: Destination['fields'] = text
+const scheduled = { ...immediate, scheduleAt: 800 }
+// @ts-expect-error even a prebuilt fields object cannot schedule an immediate plan
+const future: Destination['fields'] = scheduled
 declare const input: PlanInput
 declare const preview: Preview
 declare const media: Media

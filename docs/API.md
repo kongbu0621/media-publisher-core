@@ -69,7 +69,7 @@ try {
 
 可直接运行包内的 `examples/local.mjs`。控制、执行和提交进度三个文件必须配套保存。缺失、错配、执行库单独回退或旧版开发库只能先[只读核对](DATABASE.md)。执行库保持 SQLite 格式 v2。模拟宿主、来源与接收端还须保留各自目录中的 `simulation-progress.sqlite`。旧版模拟文件没有这份进度，打开时会报告 `UNSUPPORTED_STORE`，不会自动迁移。`inspect` 仍支持 v1，只反映所读文件的内容，无法证明快照最新。不得据此恢复外发或重新初始化。宿主和适配器由调用方拥有。每个控制器只负责自己取得的执行库、写锁、借用任务和读取器。
 
-- `createPlan(input)` 也导出为 `/engine` 的 `plan`。输入含唯一视频、非空目标集合及 UTC 毫秒 `asOf`。素材含 `sha256`、`byteLength`、主流索引 `primary` 和完整检测报告 `report`。每个目标沿用预演的 `profile`、`capabilities`、最终 `fields` 和可选 `cover`，必须明确 `fields.visibility` 及 `mode`。缺失与空值分别处理。未定义的字段、非法主体及非规范摘要会抛错。
+- `createPlan(input)` 也导出为 `/engine` 的 `plan`。输入含唯一视频、非空目标集合及 UTC 毫秒 `asOf`。素材含 `sha256`、`byteLength`、主流索引 `primary` 和完整检测报告 `report`。每个目标沿用预演的 `profile`、`capabilities`、最终 `fields` 和可选 `cover`，必须明确 `fields.visibility` 及 `mode`。α17 起，`Destination.fields` 在预演字段类型上增加 `{ visibility: string; scheduleAt?: never }`。从宽类型的预演对象构建正式输入时，先选定可见范围并移除定时字段。缺失与空值分别处理。未定义的字段、非法主体及非规范摘要会抛错。
 - `DIRECT` 一次调用提交全部素材。`MANUAL` 只在本人要求时交接。两者仅接受按顺序请求 `UPLOAD` 与 `SUBMIT`。`STAGED` 允许分步上传、建稿和最终提交。`parts` 可省略，或按视频、封面顺序各列一组正整数字节长度，空组代表整件，分片须恰好覆盖文件。`draft: true` 显式增加草稿步骤。计划不发起定时动作。
 - 计划按平台和稳定账号归一排序并递归冻结。查看 `targets[].decision` 的原因、动作和证据时窗。只有整批通过才为 `READY`。`approvalFor(requestId, approvalId, plan, startsAt, expiresAt, approvedBy, authorizationRef)` 生成批准数据，宿主必须独立保管并认可其准确绑定。生效区间含起点、不含终点。授权引用只存不透明标识，禁止传入账号秘密。
 - `confirm` 从完整输入重算计划。首次登记按一个执行库事务完成所有目标。读回时复算命令与批准绑定。写入提交进度失败时执行库可能已有决定，禁止用新号重试。原号原负载返回原批次最新状态或 `WITHDRAWN`。原号异参拒绝。若调用结果丢失，使用 `get` 查回或以原参数重试。`get` 返回 `null` 只表示当前未查到。
