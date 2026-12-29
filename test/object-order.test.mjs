@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Publisher } from '../dist/engine.js'
 import { input } from '../examples/local.mjs'
-import { event, rig } from './support.mjs'
+import { event, rig, withRemoteDraft } from './support.mjs'
 
 function objectReceipt(upload, revision) {
   return event(upload, {
@@ -18,7 +18,7 @@ async function staged(t, stage = 'UPLOAD') {
   const data = input()
   const first = data.targets[0]
   first.mode = 'STAGED'
-  if (stage === 'DRAFT') first.draft = true
+  if (stage === 'DRAFT') withRemoteDraft(first)
   if (stage === 'UPLOAD_PART') first.parts = [[50, 50], []]
   const [a] = r.register(data)
   const send = async x => (await r.p.run(x.targetId, x.version)).target

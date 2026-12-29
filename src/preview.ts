@@ -66,7 +66,9 @@ function cardFor(target: Target, video: Asset, asOf: number, ids: Set<string>, d
   if (
     !Array.isArray(requested) ||
     requested[0] !== 'UPLOAD' ||
-    !(requested.length === 1 || (requested.length === 2 && requested[1] === 'SUBMIT')) ||
+    !(requested.length === 1 ||
+      (requested.length === 2 && (requested[1] === 'DRAFT' || requested[1] === 'SUBMIT')) ||
+      (requested.length === 3 && requested[1] === 'DRAFT' && requested[2] === 'SUBMIT')) ||
     fields.scheduleAt !== undefined
   )
     throw TypeError('UNSUPPORTED_PREVIEW_SCOPE')
@@ -84,6 +86,7 @@ function cardFor(target: Target, video: Asset, asOf: number, ids: Set<string>, d
     steps: [
       'UPLOAD_VIDEO',
       ...(coverRef === null ? [] : ['UPLOAD_COVER']),
+      ...(requested.includes('DRAFT') ? ['DRAFT'] : []),
       ...(requested.includes('SUBMIT') ? ['FINAL_SUBMIT'] : []),
     ],
     revision: profile.revision,

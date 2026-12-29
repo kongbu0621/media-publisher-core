@@ -8,8 +8,23 @@ Node.js 24，ESM。根入口保留 P0a 的 `plan`、`comparePreview` 和 `simula
 
 - 预演使用包根的 `plan`，仅产生 `PreviewPlan/v1`。创建可审批计划使用 `/engine` 的 `createPlan`。最终展示读取该计划中的目标、字段、素材和步骤。不同检测配置得到的报告不能按文件名互换。
 - `MANUAL` 要求本人操作入口自身的规则、适配器和稳定账号证据。按该入口重建目标并重新确认，不能把原自动入口的禁止改写成允许。本人回填单独记录。
-- `draft: true` 会把远端 `DRAFT` 写入待批准步骤，哪怕只请求了 `UPLOAD`。当前动作表没有独立建稿能力。调用方若无法证实这一动作可用，应省略该选项并核对结果中没有 `DRAFT`。只上传时同时不得请求 `SUBMIT`。本地编辑草稿无需调用此接口。
+- `draft: true` 要求独立的 `DRAFT` 能力。仅上传时只请求 `UPLOAD`。本地编辑草稿无需调用此接口。
 - 当前 `effect` 与 `matched` 只比较无争议发布回执中的可见范围。标题、封面、声明等字段没有独立的平台读回值。显示时可用“已核实发布，可见范围一致”，不能据此推断所有字段均已核实。
+
+## 独立远端建稿
+
+α15 与 Specs α7 配套。下表列出 `STAGED` 的全部请求顺序。预演输入只带 `capabilities.requested`，正式目标另设 `draft`。最终审阅读取 `createPlan` 产出的实际步骤。
+
+| `capabilities.requested` | `draft` | 上传后的新动作，未复用时 |
+|---|---|---|
+| `['UPLOAD']` | 省略或 `false` | 无 |
+| `['UPLOAD', 'DRAFT']` | `true` | `DRAFT` |
+| `['UPLOAD', 'SUBMIT']` | 省略或 `false` | `FINAL_SUBMIT` |
+| `['UPLOAD', 'DRAFT', 'SUBMIT']` | `true` | `DRAFT` 再 `FINAL_SUBMIT` |
+
+顺序错误或重复动作抛出 `UNSUPPORTED_PREVIEW_SCOPE`。请求和开关不一致、在直接提交或人工交接时请求建稿，抛出 `DRAFT_SCOPE_MISMATCH`。建稿须由 `profile.rules`、`capabilities.adapter` 和 `capabilities.account` 各自的 `supports.DRAFT` 明确支持。缺证或禁止时计划为 `BLOCKED`，不能先发上传。示例默认没有建稿证据。`DRAFTED` 表示已保存远端草稿，`verified` 仍为 `false`。
+
+旧版已登记的 `draft: true` 目标若没有独立判定，原批准不能继续写入。需要写入时 `next` 显示 `NONE`，强行运行返回 `DRAFT_RECHECK_REQUIRED`。结果未知时仍可按查询权限核对。查清后停止旧目标，按 `previous.reuse` 携带完整的可复用对象，重新核验并取得新批准。复用已确认的草稿也要声明建稿范围，已完成的建稿步骤不会重发。
 
 ## 核对完整请求清单
 
@@ -49,7 +64,7 @@ try {
 可直接运行包内的 `examples/local.mjs`。控制、执行和提交进度三个文件必须配套保存。缺失、错配、执行库单独回退或旧版开发库只能先[只读核对](DATABASE.md)。执行库保持 SQLite 格式 v2。模拟宿主、来源与接收端还须保留各自目录中的 `simulation-progress.sqlite`。旧版模拟文件没有这份进度，打开时会报告 `UNSUPPORTED_STORE`，不会自动迁移。`inspect` 仍支持 v1，只反映所读文件的内容，无法证明快照最新。不得据此恢复外发或重新初始化。宿主和适配器由调用方拥有。每个控制器只负责自己取得的执行库、写锁、借用任务和读取器。
 
 - `createPlan(input)` 也导出为 `/engine` 的 `plan`。输入含唯一视频、非空目标集合及 UTC 毫秒 `asOf`。素材含 `sha256`、`byteLength`、主流索引 `primary` 和完整检测报告 `report`。每个目标沿用预演的 `profile`、`capabilities`、最终 `fields` 和可选 `cover`，必须明确 `fields.visibility` 及 `mode`。缺失与空值分别处理。未定义的字段、非法主体及非规范摘要会抛错。
-- `DIRECT` 一次调用提交全部素材。`MANUAL` 只在本人要求时交接。两者要求请求含 `UPLOAD` 与 `SUBMIT`。`STAGED` 允许仅上传或上传后提交。`parts` 可省略，或按视频、封面顺序各列一组正整数字节长度，空组代表整件，分片须恰好覆盖文件。`draft: true` 显式增加草稿步骤。计划不发起定时动作。
+- `DIRECT` 一次调用提交全部素材。`MANUAL` 只在本人要求时交接。两者仅接受按顺序请求 `UPLOAD` 与 `SUBMIT`。`STAGED` 允许分步上传、建稿和最终提交。`parts` 可省略，或按视频、封面顺序各列一组正整数字节长度，空组代表整件，分片须恰好覆盖文件。`draft: true` 显式增加草稿步骤。计划不发起定时动作。
 - 计划按平台和稳定账号归一排序并递归冻结。查看 `targets[].decision` 的原因、动作和证据时窗。只有整批通过才为 `READY`。`approvalFor(requestId, approvalId, plan, startsAt, expiresAt, approvedBy, authorizationRef)` 生成批准数据，宿主必须独立保管并认可其准确绑定。生效区间含起点、不含终点。授权引用只存不透明标识，禁止传入账号秘密。
 - `confirm` 从完整输入重算计划。首次登记按一个执行库事务完成所有目标。读回时复算命令与批准绑定。写入提交进度失败时执行库可能已有决定，禁止用新号重试。原号原负载返回原批次最新状态或 `WITHDRAWN`。原号异参拒绝。若调用结果丢失，使用 `get` 查回或以原参数重试。`get` 返回 `null` 只表示当前未查到。
 

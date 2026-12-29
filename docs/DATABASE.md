@@ -1,5 +1,9 @@
 # SQLite 和恢复顺序
 
+## α15 旧建稿计划
+
+α14 已配对的库原位升级，表结构不变。保留旧快照和回执，禁止给原批准补写 `DRAFT`。若某个旧目标申请建稿却没有对应的独立判定，只允许核对和停止，再按[接续约定](API.md#独立远端建稿)另行批准。新计划可以包含旧程序不认识的动作字段，禁止把旧程序直接指向已接受新计划的目录。
+
 ## 所有权
 
 使用本机独占的状态目录。在空目录首次建库时显式传 `initialize: true`。后续启动省略该选项。若文件丢失、版本不符或无法核对，不要通过重新初始化来恢复。正式引擎使用 Node 内置 `node:sqlite`，除控制文件外的数据文件使用 WAL、FULL 同步、外键和 STRICT 表。`execution.sqlite` 和 `receiver.sqlite` 使用 `user_version=2`，配对后的 `host.sqlite` 使用 `user_version=4`，`source.sqlite` 使用 `user_version=3`，两个进度文件均为 `user_version=1`。并发写入遇忙立即返回错误。所有持久化决定都在短事务内完成。

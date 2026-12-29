@@ -1,6 +1,6 @@
 // Pure transitions and decisions. This module never accesses a store or a port.
 import { digest } from '@kongbu0621/media-platform-specs'
-import { currentMedia, key, requireThat } from './contract.js'
+import { currentDraftScope, currentMedia, key, requireThat } from './contract.js'
 import type { Continuation, PlannedTarget } from './contract.js'
 import type { Receipt, Result } from './events.js'
 import type { Operation, Original, Status, TargetState, TargetView } from './ledger.js'
@@ -28,7 +28,8 @@ export function project(o: Original): Pick<TargetView, 'next' | 'verified' | 'ef
   // Historical integrity and eligibility to start another write are distinct.
   // A change of detector policy cannot revoke readback or evidence lookup.
   const action = nextAction(o)
-  const next = (action === 'RUN' || action === 'HANDOFF') && !currentMedia(o.command, o.target) ? 'NONE' : action
+  const next = (action === 'RUN' || action === 'HANDOFF') &&
+    (!currentDraftScope(o.target) || !currentMedia(o.command, o.target)) ? 'NONE' : action
   return { verified, effect, next }
 }
 

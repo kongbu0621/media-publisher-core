@@ -180,15 +180,25 @@ export function currentMedia(c: Command, target: PlannedTarget): boolean {
   return !conflicts.has(coverContext(cover))
 }
 
+// Legacy plans could include a DRAFT step without a decision for it.
+// Keep their original bytes for replay, but never extend such a grant.
+export function currentDraftScope(t: PlannedTarget): boolean {
+  return !t.input.draft || (t.input.mode === 'STAGED' &&
+    t.input.capabilities.requested.includes('DRAFT') && t.decision.actions.DRAFT === 'ALLOW')
+}
+
 function scalar(step: Step): Action { return { step, slot: 0, partId: 0, offset: 0, length: 0 } }
 
 export function content(t: PlannedTarget, a: Action): string {
   return a.slot ? digest(t.files[a.slot - 1]) : digest([t.files, t.input.fields])
 }
-function steps(t: Destination, files: FileRef[], subject: TargetKey): Action[] {
+function steps(t: Destination, files: FileRef[], subject: TargetKey, replay: boolean): Action[] {
   const final = t.capabilities.requested.includes('SUBMIT')
   requireThat(['DIRECT', 'STAGED', 'MANUAL'].includes(t.mode), 'INVALID_MODE')
   requireThat(t.draft === undefined || typeof t.draft === 'boolean', 'INVALID_DRAFT')
+  const draft = t.capabilities.requested.includes('DRAFT')
+  if (draft || !replay)
+    requireThat(draft === (t.draft === true) && (!draft || t.mode === 'STAGED'), 'DRAFT_SCOPE_MISMATCH')
   let actions: Action[] = []
   if (t.mode === 'STAGED') {
     requireThat(t.parts === undefined || (Array.isArray(t.parts) && t.parts.length === files.length), 'INVALID_PARTS')
@@ -264,7 +274,7 @@ function buildPlan(input: PlanInput, assess: typeof preview): Plan {
     for (const evidence of [profile.rules, capabilities.adapter, capabilities.account]) {
       exact(evidence, 'source revision verifiedAt expiresAt revoked scope supports')
       exact(evidence.scope, 'platform entry region accountType contentType stableAccountId')
-      exact(evidence.supports, 'UPLOAD SUBMIT COVER VISIBILITY QUERY SCHEDULE')
+      exact(evidence.supports, 'UPLOAD SUBMIT COVER VISIBILITY QUERY SCHEDULE DRAFT')
       id(evidence.revision)
       id(evidence.source)
     }
@@ -276,7 +286,7 @@ function buildPlan(input: PlanInput, assess: typeof preview): Plan {
     const t = bySubject.get(key(card))!
     const subject = { platform: card.platform, stableAccountId: card.stableAccountId }
     const files = t.cover ? [video, file(t.cover, 2)] : [video]
-    const actions = steps(t, files, subject)
+    const actions = steps(t, files, subject, assess === preview)
     return { ...subject, input: t, decision: card.decision as Decision, files, steps: actions }
   })
   for (const t of selected) {

@@ -2,7 +2,7 @@ import type { LookupRequest } from './authority.js'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { copy, freeze, integer, requireThat, syncResult, type Command, type PlannedTarget } from './contract.js'
-import { checkAdapter, checkWindow, requireCurrentMedia, type Adapter } from './execution.js'
+import { checkAdapter, checkWindow, requireCurrentWrite, type Adapter } from './execution.js'
 import { finishDecision, isFinalCheck, type Acceptance, type Checkpoint, type Host } from './ports.js'
 import { checkPending, type Ledger, type TargetState } from './ledger.js'
 
@@ -21,7 +21,7 @@ export function decide<T>(host: Host, store: Ledger, adapter: Adapter, term: str
   c: Command, selected: readonly PlannedTarget[], work: (db: DatabaseSync, now: number) => T,
   options: DecisionOptions<T>): T {
   store.ready(term)
-  if (point !== 'LOOKUP') requireCurrentMedia(c, selected)
+  if (point !== 'LOOKUP') requireCurrentWrite(c, selected)
   const nonce = randomUUID()
   const subjects = selected.map(({ platform, stableAccountId }) => ({ platform, stableAccountId }))
   let replies = 0, complete = false, open = true

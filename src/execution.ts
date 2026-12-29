@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { ResourceScope } from '@kongbu0621/async-resource-scope'
 import { digest, evaluate } from '@kongbu0621/media-platform-specs'
-import { content, currentMedia, freeze, Refusal, requireThat, settlement as nativeSettlement, syncResult } from './contract.js'
+import { content, currentDraftScope, currentMedia, freeze, Refusal, requireThat, settlement as nativeSettlement, syncResult } from './contract.js'
 import type { Action, Command, FileRef, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
 import { readBatch, type Acceptance } from './ports.js'
 import type { Claim, Original } from './ledger.js'
@@ -127,10 +127,12 @@ export function checkAdapter(adapter: Adapter, t: PlannedTarget) {
   requireThat(syncResult(adapter.describe(t)) === revision(t) &&
     syncResult(adapter.checkIdentity(t)) === t.stableAccountId, 'ADAPTER_CHANGED')
 }
-// An old grant remains readable. Its media may no longer qualify for a
-// new effect under the installed evidence policy. Lookup is read-only.
-export function requireCurrentMedia(c: Command, selected: readonly PlannedTarget[]) {
-  for (const target of selected) requireThat(currentMedia(c, target), 'MEDIA_RECHECK_REQUIRED')
+// An old grant remains readable even if a new write requires fresh evidence.
+export function requireCurrentWrite(c: Command, selected: readonly PlannedTarget[]) {
+  for (const target of selected) {
+    requireThat(currentDraftScope(target), 'DRAFT_RECHECK_REQUIRED')
+    requireThat(currentMedia(c, target), 'MEDIA_RECHECK_REQUIRED')
+  }
 }
 
 export function checkWindow(c: {approval: Pick<Command['approval'], 'startsAt'|'expiresAt'>}, selected: readonly PlannedTarget[], now: number, query: boolean) {
@@ -143,6 +145,7 @@ function checkEvidence(t: PlannedTarget, now: number, query: boolean) {
     const d = evaluate(profile, {}, fields, { ...capabilities, requested: ['QUERY'] }, now)
     requireThat(d.actions.QUERY === 'ALLOW', 'QUERY_UNAVAILABLE')
   } else {
+    requireThat(currentDraftScope(t), 'DRAFT_RECHECK_REQUIRED')
     const w = t.decision.window
     requireThat(w && w.startsAt <= now && now < w.expiresAt, 'EXPIRED_EVIDENCE')
     objectsValid(t.input.previous?.reuse ?? [], now)

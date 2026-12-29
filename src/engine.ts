@@ -14,7 +14,7 @@ import {
   register, save, settle, stop, stored, verifyClaim, view
 } from './ledger.js'
 import type { Claim, ManualReport, Original, TargetState, TargetView } from './ledger.js'
-import { requireCurrentMedia, delivery, Lifetime, objectsValid } from './execution.js'
+import { requireCurrentWrite, delivery, Lifetime, objectsValid } from './execution.js'
 import type { Adapter, Delivery, Media } from './execution.js'
 import { observeBatch, receipt } from './events.js'
 import { confirmReceipts, localAuthority, preflight, proveStop, requestStop, readBatch, type Checkpoint, type Host, type Withdrawal } from './ports.js'
@@ -384,7 +384,7 @@ export class Publisher {
     const o = this.#load(targetId)
     expect(o.state, expected)
     requireThat(nextAction(o) === mode, 'NOT_RUNNABLE')
-    if (mode !== 'VERIFY_ONLY') requireCurrentMedia(o.command, [o.target])
+    if (mode !== 'VERIFY_ONLY') requireCurrentWrite(o.command, [o.target])
     if (mode !== 'VERIFY_ONLY') checkGuard(this.#store.db, o)
     life.startedStopped = o.state.stopped
     life.binding = binding(o.command, o.target)

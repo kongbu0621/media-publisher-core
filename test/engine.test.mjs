@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { input, asset } from '../examples/local.mjs'
 import { approvalFor, createPlan, Publisher } from '../dist/engine.js'
 import { SimulatedHost } from '../dist/simulation.js'
-import { event, follow, grant, rig } from './support.mjs'
+import { event, follow, grant, rig, withRemoteDraft } from './support.mjs'
 
 test('T01 T02 T03 T04 T18 T19 T26 T31 canonical plan and strict media evidence', t => {
   const { host, p, adapter } = rig(t)
@@ -78,7 +78,8 @@ test('T15 T20 staged part ranges and explicit draft never count as final', async
   const slices = []
   const { p, register, adapter } = rig(t, { platform: { accepted: (d, b) => { slices.push([d.action.slot, d.action.partId, b[0]?.length, b[0]?.[0]]) } } })
   const data = input()
-  Object.assign(data.targets[0], { mode: 'STAGED', parts: [[40, 60], [20, 80]], draft: true })
+  withRemoteDraft(data.targets[0])
+  data.targets[0].parts = [[40, 60], [20, 80]]
   let [s] = register(data)
   for (const state of ['UPLOADED', 'UPLOADED', 'UPLOADED', 'UPLOADED', 'DRAFTED', 'PUBLISHED']) {
     const old = s

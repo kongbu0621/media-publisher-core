@@ -34,6 +34,13 @@ export function deferredFailure(t, dir, table) {
   }
   t.after(() => { DatabaseSync.prototype.exec = exec })
 }
+export function withRemoteDraft(t) {
+  t.mode = 'STAGED'
+  t.draft = true
+  t.capabilities.requested.splice(1, 0, 'DRAFT')
+  for (const evidence of [t.profile.rules, t.capabilities.adapter, t.capabilities.account])
+    evidence.supports.DRAFT = 'SUPPORTED'
+}
 export function grant(host, data = input(), request = 'demo') {
   const plan = createPlan(data)
   const approval = approvalFor(request, 'ok-' + request, plan, 100, 1000, 'user', 'reference')

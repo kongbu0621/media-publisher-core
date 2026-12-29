@@ -162,6 +162,9 @@ const mutations = [
   ['execution', 'await this.settlement(this.#borrow(reader, reader.read))', 'await this.#borrow(reader, reader.read)', 'port-lifetime', 'keeps the borrower active in read'],
   ['preview', 'data.asOf, evaluateVerified', 'data.asOf, evaluate', 'media-contract', 'obsolete inspection'],
   ['execution', "requireThat(currentMedia(c, target)", 'requireThat(true', 'media-contract', 'write gate'],
+  ['contract', 'if (draft || !replay)', 'if (draft)', 'draft-capability', 'draft intent'],
+  ['execution', 'requireThat(currentDraftScope(target)', 'requireThat(true', 'draft-capability', 'draft write checks'],
+  ['execution', 'requireThat(currentDraftScope(t)', 'requireThat(true', 'draft-capability', 'draft write checks'],
 
   ['decision', 'reply?.nonce === nonce', 'true', 'races', 'T38 T46'],
   ['decision', 'reply.allowed === true', '!!reply.allowed', 'races', 'T38 T46'],

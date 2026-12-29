@@ -9,6 +9,10 @@
 
 ## 正式代码验证
 
+α15 先在独立目录构建 α14 `56c9351` 及其配套的 Specs α6 `3512d41`，在另一目录构建当前版及 Specs α7。运行 `npm test`、`npm run test:pack` 和 `npm run test:mutations`。按[建稿测试](../test/draft-capability.test.mjs)检查预演、开关错配、缺证、明令禁止、上传后到期和不触发最终提交。
+
+在当前版目录运行 `node test/upgrade.mjs 旧仓目录` 和 `node test/upgrade-draft.mjs 旧仓目录`。后者由旧引擎分别写入等待建稿和建稿响应丢失的任务，关闭旧连接后在原路径恢复。查验登记回放、原目标拒绝写入、按权限查询、同批另一目标完成、停止及重新批准接续。两个分支各应只有一次建稿接收。
+
 α14 先用 [请求清单](../test/request-index.test.mjs) 检查撤回、遗漏、同数量替换、重复、权限和重入，再用 [回执保管](../test/custody.test.mjs) 检查包装发送端与原接收端的清单不一致。对独立构建的 α12、α13 分别运行 `node test/upgrade.mjs 旧仓目录`。α13 按既有绑定重开，不提供旧版迁移依据。两条中断路径均核对接收操作号和落库次数。
 
 先按[运行说明](../README.md)安装。`npm test` 编译产品、校验声明并运行预演、正式引擎、独立进程、竞争、存储故障和压力测试。`npm run test:matrix` 通过产品接口单独复跑下述 1,227 种次序。`npm run test:mutations` 在临时目录改动编译结果，基线通过后逐项检查断言。`npm run test:pack` 验证安装包白名单和独立消费者。详细边界见[产品验收](ACCEPTANCE.md)。

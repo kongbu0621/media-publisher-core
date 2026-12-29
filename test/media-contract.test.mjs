@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { assertSharedCovers } from '../dist/index.js'
 import { createPlan, approvalFor } from '../dist/engine.js'
-import { requireCurrentMedia } from '../dist/execution.js'
+import { requireCurrentWrite } from '../dist/execution.js'
 import { input } from '../examples/local.mjs'
 import { rig } from './support.mjs'
 
@@ -33,12 +33,12 @@ test('T04 write gate checks only the affected target and cannot reuse an old ver
   const plan = structuredClone(createPlan(input()))
   const [a, b] = plan.targets
   const c = {plan}
-  requireCurrentMedia(c, [a, b])
+  requireCurrentWrite(c, [a, b])
   delete a.input.cover.report.imageCheckVersion
-  assert.throws(() => requireCurrentMedia(c, [a]), /MEDIA_RECHECK_REQUIRED/)
-  requireCurrentMedia(c, [b])
+  assert.throws(() => requireCurrentWrite(c, [a]), /MEDIA_RECHECK_REQUIRED/)
+  requireCurrentWrite(c, [b])
   delete plan.video.report.streamInventory[0].geometryFrames
-  assert.throws(() => requireCurrentMedia(c, [b]), /MEDIA_RECHECK_REQUIRED/)
+  assert.throws(() => requireCurrentWrite(c, [b]), /MEDIA_RECHECK_REQUIRED/)
 })
 
 test('T04 diagnostics extend the envelope but cannot change an approved plan', t => {
