@@ -1,5 +1,13 @@
 # P0b-R 验收记录
 
+## α18 清理失败与历史恢复
+
+2026-12-30 在 Linux、Node.js 24.24.0 的空目录中从缓存执行 `npm ci --offline`，配套 Quality α9 `8f069da`、Specs α10 `ee8a707`、Scope 0.1.0。`npm test` 通过 891 项。`npm run test:pack` 完成独立安装、类型、预演与恢复检查。
+
+- 工作台联测使用合成视频和音轨，模拟解码后快照清理失败。流记录保留，Specs 得到 `UNRESOLVED`，引擎得到 `BLOCKED`。
+- [升级脚本](../test/upgrade.mjs)使用 α12 至 α17 六个旧构建，接收前后中断各一次。异路径副本均被拒绝，原库恢复后接收总数分别为 1 和 2。
+- 引擎、Specs、Scope 和 Quality 的离线证据模块编译产物与 α17 组合相同。执行顺序与变异测试沿用下方 α17 的记录，本轮未重跑这两项。
+
 ## α17 正式计划字段与升级
 
 2026-12-30 在 Linux、Node.js 24.24.0 的独立副本中与 Quality α8 `4b541bb`、Specs α9 `4674e20`、Scope 0.1.0 联测。`npm test` 通过 891 项及声明检查。`npm run test:pack` 离线安装、消费端类型、预演和恢复均通过。

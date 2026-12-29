@@ -1,6 +1,6 @@
 # media-publisher-core
 
-**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.17 开发候选**
+**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.18 开发候选**
 
 把审阅过的计划拆成独立目标，在本机 SQLite 保存每次提交、撤销、平台回执和恢复依据。重启后能区分已发布、仍在审核、已停止后续步骤和结果未知。内置适配器只模拟本机接收，不连接真实平台。
 
@@ -17,6 +17,10 @@
 本机模拟接收端、来源和宿主把待办清单的摘要写入各自的提交标识。来源另存撤权暂停清单的摘要。若待办缺失或错位，`QUEUE_MISMATCH` 会阻止放行。先保留现场并核对原件，再执行恢复。详见[交接故障测试](test/queues.test.mjs)。
 
 引擎还会核对每条原始回执。即使最新查询省略了作品号，先前或迟到的作品关联仍会阻止错误接续。原件缺失或与绑定记录不符时，保留待办，先修复存储再恢复。详见[回执完整性测试](test/evidence.test.mjs)。
+
+## alpha.18 检测依赖与升级
+
+配套 Quality α9 和 Specs α10。检测快照未清理时，原本解码成功的报告降为未完成，不能用来建立可批准的发布计划。收到此类报告后先核对临时目录并重新检测。已有执行记录仍可按原请求恢复。
 
 ## alpha.17 正式计划的字段约束
 
@@ -66,8 +70,8 @@
 
 使用 Node.js 24 和 npm。将下列三个同级依赖按顺序放在本仓的相邻同名目录，在各自目录先运行 `npm ci` 和 `npm run build`。精确版本与验证基线如下。
 
-- [media-quality-core 0.1.0-alpha.8](https://github.com/kongbu0621/media-quality-core/tree/4b541bb31c76e75fbeedae6fb4e6e2de5b0da583) 提供公开的媒体证据验证接口。
-- [media-platform-specs 0.1.0-alpha.9](https://github.com/kongbu0621/media-platform-specs/tree/4674e20ea9575c5ca5db0c1c9d7541dcee7408d4) 提供规范摘要和平台判定。
+- [media-quality-core 0.1.0-alpha.9](https://github.com/kongbu0621/media-quality-core/tree/8f069daf361a09996f7ce21c10e5f7c2789e09e2) 提供公开的媒体证据验证接口。
+- [media-platform-specs 0.1.0-alpha.10](https://github.com/kongbu0621/media-platform-specs/tree/ee8a707ad5845879f969a1854e4da5dac0d196e2) 提供规范摘要和平台判定。
 - [async-resource-scope 0.1.0](https://github.com/kongbu0621/async-resource-scope/tree/a06e45c1c072e12dc1f167d5967d57e3e6beb360) 管理每次运行的中断、借用与清理。
 
 在本仓运行以下命令。
@@ -87,7 +91,7 @@ npm pack
 独立使用时在四个已构建仓库分别运行 `npm pack`，将产出的四个包放在消费项目目录，执行以下命令。三个运行时 peer 均用准确版本，示例无需账号。
 
 ```sh
-npm install ./kongbu0621-media-quality-core-0.1.0-alpha.8.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.9.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.17.tgz
+npm install ./kongbu0621-media-quality-core-0.1.0-alpha.9.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.10.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.18.tgz
 node node_modules/@kongbu0621/media-publisher-core/examples/local.mjs
 ```
 
