@@ -1,4 +1,4 @@
-import { provisionReceiver } from "./custody.js"
+import { provisionReceiver } from './custody.js'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
@@ -200,7 +200,7 @@ export class SimulatedPlatform implements Adapter, Sender {
   acknowledge(e: Receipt) { this.#acknowledge([e]) }
   acknowledgeBatch(events: readonly Receipt[]) { this.#acknowledge(readBatch(events, receipt)) }
   #acknowledge(events: readonly Receipt[]) {
-    checkReceipts(this,events)
+    checkReceipts(this.#store,events)
     if (!events.length) return
     this.#store.write(() => {
       for (const e of events) {

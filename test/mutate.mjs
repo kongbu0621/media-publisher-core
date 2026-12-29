@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 
 // Independent compiled copies. Only a failing assertion kills a mutation.
 const mutations = [
+  ['host', 'complete(receiver, events, true);', 'void 0;', 'custody', 'wrapped empty Sender'],
   ['ledger', "check(one(db, 'SELECT 1 FROM execution_intent WHERE singleton=1 AND seal=?', seal), 'EXECUTION_MISMATCH');",
     'void 0;', 'pairing-intent', 'interrupted host pin'],
   ['custody', "check(r.id === h.peer, 'CUSTODY_MISMATCH');", 'void 0;', 'custody', 'empty receiver'],

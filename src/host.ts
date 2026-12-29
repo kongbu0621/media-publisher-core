@@ -403,7 +403,9 @@ export class SimulatedHost implements Host {
   #senderEvents() {
     // A port may recycle its buffers as soon as verification starts.
     // Own every value before the first callback, including for admission.
-    const receiver = receivers.get(this.#sender)
+    // A wrapper is not a new source of truth. The actual adapter was
+    // selected before recovery, even when its public sender is decorated.
+    const receiver = this.#receiver
     const before = receiver?.progress()
     const events = readBatch(this.#sender.pending(), receipt)
     if (receiver) {
@@ -490,7 +492,7 @@ export class SimulatedHost implements Host {
   #acceptance(q: Challenge, c: Command, target: PlannedTarget, epoch: string, sampled: number,
     inbox: string, retained: string): Finalizer {
     const subject = key(target)
-    const sender = receivers.get(this.#sender)
+    const sender = this.#receiver
     const progress = sender?.progress()
     return admission => {
       if (admission) requireThat(this.#receiver && this.#receiver === receivers.get(admission.receiver), 'RECEIVER_MISMATCH')
@@ -620,7 +622,7 @@ export class SimulatedHost implements Host {
     if (incoming.length) {
       keep(this.#source, incoming)
       syncResult(this.#options.checkpoint?.('RETAINED'))
-      handover(this.#source, incoming, () => confirmReceipts(this.#sender, incoming, () => {
+      handover(this.#source, incoming, () => confirmReceipts(this.#receiver ?? this.#sender, incoming, () => {
         if (incoming.length === 1) return this.#sender.acknowledge(incoming[0]!)
         if (this.#sender.acknowledgeBatch) return this.#sender.acknowledgeBatch(incoming)
         for (const e of incoming) syncResult(this.#sender.acknowledge(e))

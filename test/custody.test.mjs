@@ -119,3 +119,19 @@ test('T37 T54 paired second host cannot collect originals from a shared receiver
     assert.equal(adapter.hits().length,1)
   } finally { await q.close(); other.close() }
 })
+
+test('T37 T55 a wrapped empty Sender cannot hide originals from the pinned receiver', async t => {
+  const { p, dir, adapter, late, a } = await history(t)
+  adapter.emit(late)
+  await p.close()
+  const empty = new SimulatedPlatform(directory(t), { initialize:true })
+  const sender = Object.fromEntries(['pending','progress','verify','acknowledge'].map(k => [k,empty[k].bind(empty)]))
+  const host = new SimulatedHost(dir,sender,live)
+  const q = new Publisher({ directory:dir, host, adapter, media })
+  try {
+    assert.throws(() => q.recover(), /INCOMPLETE_SYNC|CUSTODY_MISMATCH/)
+    assert.deepEqual(adapter.pending(),[late])
+    assert.equal(q.target(a.targetId).verified,false)
+    assert.equal(adapter.hits().length,1)
+  } finally { await q.close(); host.close(); empty.close() }
+})
