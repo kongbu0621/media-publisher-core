@@ -88,6 +88,7 @@ const mutations = [
   ['state', "if (old?.status === 'UNKNOWN' || !old)", "if (!old) return 'advance'; if (old?.status === 'UNKNOWN')",
     'local-order', 'NOT_SENT poll first'],
   ['state', '!old.releaseConflict', 'true', 'local-order', 'old conflicting release'],
+  ['state', "next === 'VERIFY_ONLY' && !lookupCandidate(t)", 'false', 'recheck', 'lookup stays with the original'],
   ['queue', 'seals.clock === undefined || seals.clock === saved', 'true', 'clock-continuity', 'damaged clock regression'],
   ['preview', 'aspects.get(context) !== aspect', 'false', 'cover-aspect', 'same cover cannot assert'],
   ['preview', 'if (aspect !== null)', 'if (true)', 'cover-aspect', 'equivalent cover ratios'],

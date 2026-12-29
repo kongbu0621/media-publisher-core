@@ -9,6 +9,8 @@
 
 ## 正式代码验证
 
+α16 依赖 Quality α7、Specs α8 和 Scope 0.1.0。先用[争议归属测试](../test/recheck.test.mjs)让旧目标的迟到成功回执与先前否定冲突。分别建立直接提交、分步执行和人工交接的后继目标，对比在线视图、`inspect` 与重开结果。再用[接续链测试](../test/lineage.test.mjs)区分只有领取意图、已有许可、已登记交接三个中断位置。测试实际 `lookupScope` 与显示入口是否一致，并确认无新增接收。用 `node test/upgrade.mjs 旧仓目录` 检查 α15 接收前后中断的原位恢复。
+
 α15 先在独立目录构建 α14 `56c9351` 及其配套的 Specs α6 `3512d41`，在另一目录构建当前版及 Specs α7。运行 `npm test`、`npm run test:pack` 和 `npm run test:mutations`。按[建稿测试](../test/draft-capability.test.mjs)检查预演、开关错配、缺证、明令禁止、上传后到期和不触发最终提交。
 
 在当前版目录运行 `node test/upgrade.mjs 旧仓目录` 和 `node test/upgrade-draft.mjs 旧仓目录`。后者由旧引擎分别写入等待建稿和建稿响应丢失的任务，关闭旧连接后在原路径恢复。查验登记回放、原目标拒绝写入、按权限查询、同批另一目标完成、停止及重新批准接续。两个分支各应只有一次建稿接收。

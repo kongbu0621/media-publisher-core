@@ -97,7 +97,13 @@ for (const stage of ['INTENT', 'PERMITTED', 'HANDOFF']) {
     p.recover()
     const state = p.target(next.targetId)
     assert.equal(state.state, manual ? 'HANDOFF' : 'UNKNOWN')
-    assert.equal(state.next, 'VERIFY_ONLY')
+    assert.equal(state.next, stage === 'INTENT' ? 'NONE' : 'VERIFY_ONLY')
+    if (stage === 'INTENT') {
+      assert.equal(state.operations[0].permit, null)
+      assert.throws(() => p.lookupScope(next.targetId), /NO_LOOKUP/)
+    } else {
+      assert.equal(p.lookupScope(next.targetId).operationId, state.operations[0].operationId)
+    }
     await assert.rejects(p.run(next.targetId, state.version), /NOT_RUNNABLE/)
     assert.equal(adapter.hits().length, 1)
   })

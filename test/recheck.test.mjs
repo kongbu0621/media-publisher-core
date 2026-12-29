@@ -72,20 +72,38 @@ test('T08 T17 an unordered negative cannot turn an acknowledged work into a new 
   assert.equal(adapter.hits().length, 1)
 })
 
-test('T25 T53 old success contradicts a newer negative after ownership transfer', async t => {
-  const { p, register, adapter } = rig(t, { platform: { result: () => ({
-    status: 'NOT_SENT', revision: 8, workId: null, visibility: null
-  }) } })
-  const [a] = register()
-  const old = (await p.run(a.targetId, 0)).target
-  p.cancel(a.targetId, old.version)
-  const [next] = register(follow(p.target(a.targetId)), 'next')
-  adapter.emit(event(old, { revision: 1 }))
-  p.sync()
-  assert.ok(p.target(a.targetId).disputed && p.target(next.targetId).disputed)
-  await assert.rejects(p.run(next.targetId, p.target(next.targetId).version), /NOT_RUNNABLE/)
-  assert.equal(adapter.hits().length, 1)
-})
+for (const mode of ['DIRECT', 'STAGED', 'MANUAL']) {
+  test('T25 T53 old success disputes the whole chain, lookup stays with the original ' + mode, async t => {
+    const { p, register, adapter, opts, dir, host } = rig(t, { platform: { result: () => ({
+      status: 'NOT_SENT', revision: 8, workId: null, visibility: null
+    }) } })
+    const [a] = register()
+    const old = (await p.run(a.targetId, 0)).target
+    p.cancel(a.targetId, old.version)
+    const [next] = register(follow(p.target(a.targetId), mode), 'next')
+    adapter.emit(event(old, { revision: 1 }))
+    p.sync()
+    const fenced = p.target(next.targetId)
+    assert.equal(fenced.disputed, true)
+    assert.equal(fenced.operations.length, 0)
+    assert.equal(fenced.next, 'NONE')
+    assert.deepEqual(inspect(dir, 'next', host).targets[0], fenced)
+    await p.close()
+    const q = new Publisher(opts)
+    t.after(() => q.close())
+    q.recover()
+    assert.deepEqual(q.get('next').targets[0], fenced)
+    assert.throws(() => q.lookupScope(next.targetId), /NO_LOOKUP/)
+    await assert.rejects(q.reconcile(next.targetId), /NO_LOOKUP/)
+    const run = mode === 'MANUAL' ? q.beginHandoff(next.targetId, fenced.version) : q.run(next.targetId, fenced.version)
+    await assert.rejects(run, /NOT_RUNNABLE/)
+    const original = q.target(a.targetId)
+    assert.equal(original.disputed, true)
+    assert.equal(original.next, 'VERIFY_ONLY')
+    assert.equal(q.lookupScope(a.targetId).operationId, old.operations[0].operationId)
+    assert.equal(adapter.hits().length, 1)
+  })
+}
 
 for (const mode of ['DIRECT', 'MANUAL', 'LOOKUP']) {
   test('T33 T41 T45 final attestation cannot outrun a concurrent revocation ' + mode, async t => {

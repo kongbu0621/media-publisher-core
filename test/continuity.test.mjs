@@ -395,6 +395,7 @@ test('T49 a lost pre-permit owner needs a real non-delivery attestation', async 
   const pending = p.target(a.targetId)
   assert.equal(pending.state, 'UNKNOWN')
   assert.equal(pending.operations[0].permit, null)
+  assert.equal(pending.next, 'NONE')
   project(db, a, raw => { raw.state = raw.operations[0].status = 'NOT_SENT' })
   assert.throws(() => p.target(a.targetId), /OUTCOME_MISMATCH/)
   assert.equal(adapter.hits().length, 0)

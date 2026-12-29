@@ -3,7 +3,7 @@ import { approvalSnapshot, type LookupApproval, type LookupScope } from './autho
 export type { LookupApproval, LookupScope, LookupTerms, LookupRequest } from './authority.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { decide, type DecisionOptions } from './decision.js'
-import { nextAction } from './state.js'
+import { lookupCandidate, nextAction } from './state.js'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { CleanupReport } from '@kongbu0621/async-resource-scope'
@@ -356,8 +356,8 @@ export class Publisher {
     return this.#use(targetId, expected, 'HANDOFF')
   }
   #scope(o: Original): LookupScope {
-    const op = issued(o.state)
-    requireThat(nextAction(o) === 'VERIFY_ONLY' && op && (op.permit || op.action.step === 'HANDOFF'), 'NO_LOOKUP')
+    const op = lookupCandidate(o.state)
+    requireThat(nextAction(o) === 'VERIFY_ONLY' && op, 'NO_LOOKUP')
     return freeze({storeId:this.#store.identity, requestId:o.command.requestId, payloadDigest:o.command.payloadDigest,
       platform:o.target.platform, stableAccountId:o.target.stableAccountId, targetId:o.state.targetId, operationId:op.operationId})
   }
@@ -465,8 +465,8 @@ export class Publisher {
         const d = dispatch(version, (db, now) => {
           const record = current(db, now)
           expect(record.state, version)
-          const op = issued(record.state)
-          requireThat(op && (op.permit || op.action.step === 'HANDOFF'), 'NO_LOOKUP')
+          const op = lookupCandidate(record.state)
+          requireThat(op, 'NO_LOOKUP')
           requireThat(scope && digest(this.#scope(record)) === digest(scope), 'LOOKUP_SCOPE')
           life.operationId = op.operationId
           return delivery(record, op.operationId)

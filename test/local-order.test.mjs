@@ -51,7 +51,9 @@ for (const status of ['NOT_SENT', 'REJECTED']) {
         for (const owner of [a, middle, next]) {
           const view = q.target(owner.targetId)
           assert.equal(view.disputed, true, JSON.stringify({ u, n }))
-          assert.equal(view.next, 'VERIFY_ONLY')
+          // The first operation had no permit and the successors never ran.
+          assert.equal(view.next, 'NONE')
+          assert.throws(() => q.lookupScope(owner.targetId), /NO_LOOKUP/)
         }
         const version = q.target(next.targetId).version
         await assert.rejects(manual ? q.beginHandoff(next.targetId, version) : q.run(next.targetId, version), /NOT_RUNNABLE/)

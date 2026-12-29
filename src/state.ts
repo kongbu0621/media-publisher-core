@@ -9,6 +9,13 @@ export function issued(t: TargetState) {
   return t.operations.at(-1)
 }
 
+// Disputes fence the whole chain. Lookup needs this target's own
+// permitted operation. A handoff records permission at claim time.
+export function lookupCandidate(t: TargetState) {
+  const op = issued(t)
+  return op && (op.permit || op.action.step === 'HANDOFF') ? op : undefined
+}
+
 export function nextAction(o: Original): TargetView['next'] {
   const t = o.state
   if (t.disputed || ['HANDOFF', 'UNKNOWN', 'IN_FLIGHT', 'REVIEWING', 'ACCEPTED', 'SCHEDULED'].includes(t.state))
@@ -27,9 +34,10 @@ export function project(o: Original): Pick<TargetView, 'next' | 'verified' | 'ef
     latest.visibility === o.target.input.fields.visibility ? 'MATCH' : 'MISMATCH'
   // Historical integrity and eligibility to start another write are distinct.
   // A change of detector policy cannot revoke readback or evidence lookup.
-  const action = nextAction(o)
-  const next = (action === 'RUN' || action === 'HANDOFF') &&
-    (!currentDraftScope(o.target) || !currentMedia(o.command, o.target)) ? 'NONE' : action
+  let next = nextAction(o)
+  if ((next === 'RUN' || next === 'HANDOFF') &&
+    (!currentDraftScope(o.target) || !currentMedia(o.command, o.target))) next = 'NONE'
+  if (next === 'VERIFY_ONLY' && !lookupCandidate(t)) next = 'NONE'
   return { verified, effect, next }
 }
 
