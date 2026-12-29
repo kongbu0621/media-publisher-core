@@ -1,6 +1,6 @@
 # media-publisher-core
 
-**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.12**
+**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.13 开发候选**
 
 把审阅过的计划拆成独立目标，在本机 SQLite 保存每次提交、撤销、平台回执和恢复依据。重启后能区分已发布、仍在审核、已停止后续步骤和结果未知。内置适配器只模拟本机接收，不连接真实平台。
 
@@ -17,6 +17,10 @@
 本机模拟接收端、来源和宿主把待办清单的摘要写入各自的提交标识。来源另存撤权暂停清单的摘要。若待办缺失或错位，`QUEUE_MISMATCH` 会阻止放行。先保留现场并核对原件，再执行恢复。详见[交接故障测试](test/queues.test.mjs)。
 
 引擎还会核对每条原始回执。即使最新查询省略了作品号，先前或迟到的作品关联仍会阻止错误接续。原件缺失或与绑定记录不符时，保留待办，先修复存储再恢复。详见[回执完整性测试](test/evidence.test.mjs)。
+
+## alpha.13 模拟库升级
+
+首次打开旧部署前先停写并按[升级步骤](docs/DATABASE.md#alpha13-保管链迁移)核实原执行库、来源与接收端。即使 α12 已完成双向配对，仍需两份可信进度。只有执行库号不足以建立回执归属。打开过程可能写入迁移记录，不能用正式目录试错。
 
 ## alpha.12 执行库归属和只读授权
 
@@ -65,7 +69,7 @@ npm pack
 独立使用时在四个已构建仓库分别运行 `npm pack`，将产出的四个包放在消费项目目录，执行以下命令。三个运行时 peer 均用准确版本，示例无需账号。
 
 ```sh
-npm install ./kongbu0621-media-quality-core-0.1.0-alpha.6.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.6.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.12.tgz
+npm install ./kongbu0621-media-quality-core-0.1.0-alpha.6.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.6.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.13.tgz
 node node_modules/@kongbu0621/media-publisher-core/examples/local.mjs
 ```
 

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -64,6 +64,26 @@ for (const mode of ['received', 'before']) {
     }
     if (paired) {
       const verified = migration(directory)
+      // A stopped backup has the right tips but is not a new deployment.
+      const copy = mkdtempSync(join(tmpdir(), 'p0br-moved-'))
+      try {
+        cpSync(directory, copy, { recursive: true })
+        let moved, other, engine
+        try {
+          assert.throws(() => {
+            moved = new SimulatedPlatform(copy)
+            other = new SimulatedHost(copy, moved, { ...verified, executionDirectory: copy })
+            engine = new Publisher({ directory: copy, adapter: moved, host: other, media })
+          }, /EXECUTION_MISMATCH/)
+          assert.deepEqual(sql(copy, 'SELECT subject,op FROM hits ORDER BY seq', 'receiver'), before)
+          assert.deepEqual(hits(), before)
+        } finally {
+          await engine?.close()
+          other?.close()
+          moved?.close()
+        }
+      } finally { rmSync(copy, { recursive: true, force: true }) }
+      console.log(version, mode, 'relocated copy refused, original unchanged')
       const probe = new SimulatedPlatform(directory)
       for (const role of ['absent','source','receiver']) {
         const options = role === 'absent' ? {} : { legacyCustody: { ...verified.legacyCustody, [role]:'wrong' } }

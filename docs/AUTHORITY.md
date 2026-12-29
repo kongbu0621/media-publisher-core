@@ -1,4 +1,6 @@
-# Publisher 本机执行与授权设计 · α12
+# Publisher 本机执行与授权设计 · α12 与 α13
+
+α13 沿用 α12 的独立查询及执行归属，补充首次选择、三端保管和批次确认。旧库首次打开前按[保管链迁移](DATABASE.md#alpha13-保管链迁移)准备可信进度。下文的 α12 验收数字只对应原基线。
 
 设计基线为 [α11](https://github.com/kongbu0621/media-publisher-core/commit/a6c56fe99557b38cc7c68e0b2f05317d9616d49b)。本文约束本机受管模拟器，连同[提交顺序](DELIVERY.md)和[原有需求](REQUIREMENTS.md)验收。若旧说明与本文冲突，以本文规定的归属、查询与迁移条件为准。
 

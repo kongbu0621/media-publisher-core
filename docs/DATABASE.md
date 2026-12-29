@@ -164,7 +164,65 @@ ORDER BY op;
 
 沿用 `receiver_operation` 索引。自动和人工写入在接收写事务中检查同一操作号是否已有流水，已有则整次拒绝。保留非唯一索引，旧库的重复流水仍可逐条检查。主动查询沿用原操作号，不新增流水。独立观察由事件号去重。新增的时钟采样复用宿主原有时间下界及进度见证，不变更表结构。
 
+## alpha.13 保管链迁移
+
+适用于内置受管模拟器。先由外部可信记录确定要打开的是哪套部署。执行库与宿主的双向配对只覆盖两端。来源库还保有暂停决定，接收库还保有已接收但丢响应的动作，两者都须核准。旧库的 `user_version` 不能单独区分此次变化。
+
+| 打开场景 | 首次打开需要的参数 |
+|---|---|
+| 全新空目录 | 平台、宿主、控制器均显式 `initialize: true`，仅用一次 |
+| 有独立进度、未配对的旧模拟宿主（v2，含 α2–α11 的升级样本） | 可信的 `legacyExecutionId` 和 `legacyCustody` |
+| 已配对但尚无保管绑定的 α12 | 原配对保持，另提供 `legacyCustody` |
+| 已完整迁移的 α13 | 使用原目录和已配对的原端口，不需要旧参数 |
+| 缺文件、进度无从核对或部署归属不明 | 保留现场，只读核实，不初始化、不认领空库 |
+
+### 在副本演练时保留原位置
+
+已配对宿主保存宿主目录和执行目录的规范路径摘要。把整套目录复制到另一个路径，即使执行库号和两份进度都正确，也会触发 `EXECUTION_MISMATCH`。这时停止写入，保留原件。不能改表、重新初始化或绕过位置核对。
+
+- 日常回归先用真实旧版本在独立的临时目录建立样本并配对，停写后用新版在**该临时目录原位**升级。`node test/upgrade.mjs <已构建的旧版目录>` 对 α12 还会验证异路径副本必须被拒绝，原样本接收记录保持不变。
+- 演练实际备份时在隔离环境按记录的原规范路径还原所有目录，保留原相对位置和独立进度。核实清单后按下节操作。恢复前后比较请求号、目标、待办、回执和接收次数。演练库与原库不得共用可写文件。不能重现路径时仅做只读核对。
+- 当前不支持将配对部署直接搬迁到新路径。回退仍需同时满足后文的停写及无新效果条件。
+
+### 停写与取证
+
+1. 停止所有旧写进程。在打开新版前，按上方文件表成套备份各目录，包含尚未合并的 WAL 和独立进度。记录原规范路径、版本、待办、原请求与操作号、接收次数。打开模拟端口本身可能升级索引或进度格式。
+2. 在已独立确认来源的停写快照上，用只读连接核对 `controller.sqlite` 和 `execution.sqlite` 的 `SELECT id FROM store_identity WHERE singleton=1`。两者相同，且与原部署记录相符，才可用作旧执行库号。
+3. 分别在同一时点的 `source.sqlite` 与 `receiver.sqlite` 读取 `SELECT current FROM continuity WHERE singleton=1`。保留完整字符串、角色和对应目录，逐一与原部署可信记录核对。测试可从刚创建的受控夹具取值。现场不能仅凭待打开目录自报的两个值认领它。无法取得可信依据时停止迁移。
+
+### 配对、恢复与复开
+
+下例参数来自已核实的清单。使用直接的原模拟平台实例完成首次绑定。宿主与执行目录不同时，每次均指定同一 `executionDirectory`。保留原有的时钟和实时监督设置，禁止从磁盘复制旧执行任期。
+
+```js
+const adapter = new SimulatedPlatform(receiverDir)
+try {
+  const host = new SimulatedHost(hostDir, adapter, {
+    ...supervision, executionDirectory,
+    legacyExecutionId: manifest.executionId,
+    legacyCustody: { source: manifest.source, receiver: manifest.receiver }
+  })
+  try {
+    const p = new Publisher({ directory: executionDirectory, adapter, host, media })
+    try {
+      p.recover()
+      const restored = p.get(requestId)
+      // 对照原计划、逐目标操作号、待办和独立接收记录。此处不调用 run。
+      compareWithInventory(restored, host.withdrawals(), adapter.hits())
+    } finally { await p.close() }
+  } finally { host.close() }
+} finally { adapter.close() }
+```
+
+`supervision` 只提供时钟与监督回调，`compareWithInventory` 是调用方的核对函数。执行库先持久化首次宿主选择，再完成宿主固定、执行库反向绑定与宿主确认。来源与接收端先核对两份旧进度，再逐库保存保管身份，最后宿主固定关联。恢复时先校验绑定再同步撤回与回执。只读回原记录，不能由迁移触发重新上传或投稿。
+
+- `LEGACY_EXECUTION_REQUIRED` 或 `LEGACY_CUSTODY_REQUIRED` 表示缺少必要迁移信息。`EXECUTION_MISMATCH`、`CUSTODY_MISMATCH` 或 `RECEIVER_MISMATCH` 需核对原目录、归属、实例与进度。不要删表、清空待办或创建新见证。
+- 中断时可能只有部分角色已提交。保留原目录，用**同一份迁移前清单**重开，不能从改变后的进度重新生成输入。依次核对各目标、停止与回执，已接收次数保持不变。完成后关闭全部端口，省略旧参数再开一次验证。
+- 发生故障时停写，保留失败现场。仅在确认没有丢失后来产生的效果时才可整套恢复兼容副本。出现外部效果或证据无法对账时维持只读，先核对原动作。禁止新旧进程交替写入。
+
 ## alpha.12 配对与升级
+
+本节记录目标版本为 α12 的操作。迁入 α13 使用[保管链迁移](#alpha13-保管链迁移)。
 
 1. 停止所有旧进程。成套备份控制、执行、宿主、来源、接收及各自进度文件，保留 WAL 中未合并的提交。核实原部署的主机、实际路径和备份时点。禁止不同版本的进程交替写入。
 2. 对有配套进度的旧部署，使用已核实归属的备份或部署清单取得原执行库号。用只读连接分别在原 `controller.sqlite`、`execution.sqlite` 运行 `SELECT id FROM store_identity WHERE singleton=1` 交叉核对。两个值相等只能证明这两个文件配套。不可把当前打开目录的查询结果直接当作宿主授权。无法独立确定归属时仅做只读核实。

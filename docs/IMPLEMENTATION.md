@@ -235,4 +235,10 @@ node --test test/{grant-batch,controller-wait,object-order,receiver-lookup,media
 
 ## α13 实施顺序
 
+先区分构建输入。α12 对照用 `12f2b1fc2ef904e5db1787998a7e1fa419829de3` 的独立构建，当前候选为 `0.1.0-alpha.13`。两个版本分别编译，避免共用构建产物。
+
+1. 同级依赖按 README 构建。执行 `node docs/verification/custody.mjs` 检查独立模型，再用 `npm test` 校验源码、公开类型及产品行为。重点查看 pairing-intent、custody、custody-batch、custody-edges 和 withdrawal-proof。
+2. 使用 `node test/upgrade.mjs /path/to/built/alpha12`。缺少或错置任一保管进度必须拒绝。模拟接收后强杀，四次离线重启不增加接收，查询后两个目标均核实。接收前强杀时首个目标仅接收一次，第二目标仍可区分未领取与未决。旧版目录与新版目录各用对应依赖。
+3. 先按[数据库说明](DATABASE.md#alpha13-保管链迁移)做隔离升级，再验证同版复开。核对角色、操作号、停止、回执及计数，异常时保留原件。用 `npm run test:pack` 检查安装包中的 custody 代码与声明。时序、变异、积压及更早版本的成绩按构建单列。
+
 需求沿用本机模拟、单写、逐主体停止、历史交接及不重投约束。按 [十二维扩展验收](AUTHORITY.md) 先运行独立模型，再分别验证执行配对中断、保管库归属、撤回原件与确认、回执清单及剩余项。持久化与身份在执行库和模拟端各自实现，控制器只要求端口提供可核对的同步结果。不得借由工作台、媒体检测或规则包写入发布事实。保留原有模型、时序、变异与跨版恢复验收。
