@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
-import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, realpathSync, type BigIntStats } from 'node:fs'
 import { join } from 'node:path'
 
 export function check(ok: unknown, code = 'INCONSISTENT_STORAGE'): asserts ok {
@@ -68,12 +68,40 @@ export function directory(path: string): string {
   return realpathSync(path)
 }
 
-export function database(dir: string, name: string, schema: string, initialize: boolean, version: 1 | 2 | 3 | 4 = 1, legacy?: number): DatabaseSync {
+// SQLite locks and open handles follow the inode even if a different
+// database now occupies its path. Never rebind a live connection.
+export class StoreFile extends DatabaseSync {
+  readonly #file: string
+  readonly #opened: BigIntStats
+  #failed = false
+
+  constructor(file: string) {
+    const prior = lstatSync(file, { bigint: true, throwIfNoEntry: false })
+    if (prior) check(prior.isFile() && prior.nlink === 1n && realpathSync(file) === file, 'ALIASED_STORE')
+    super(file)
+    try {
+      this.#file = file
+      this.#opened = prior ?? lstatSync(file, { bigint: true })
+      this.verifyFile()
+    } catch (error) { this.close(); throw error }
+  }
+  verifyFile() {
+    check(!this.#failed, 'STORE_REPLACED')
+    try {
+      const current = lstatSync(this.#file, { bigint: true })
+      if (current.isFile() && current.nlink === 1n && current.dev === this.#opened.dev &&
+          current.ino === this.#opened.ino && realpathSync.native(this.#file) === this.#file) return
+    } catch { /* A missing or unreadable path also loses custody. */ }
+    this.#failed = true
+    throw Error('STORE_REPLACED')
+  }
+}
+
+export function database(dir: string, name: string, schema: string, initialize: boolean, version: 1 | 2 | 3 | 4 = 1, legacy?: number) {
   const file = join(dir, name)
   const exists = existsSync(file)
   check(exists || initialize, 'MISSING_STORE')
-  if (exists) check(statSync(file).nlink === 1 && realpathSync(file) === file, 'ALIASED_STORE')
-  const db = new DatabaseSync(file)
+  const db = new StoreFile(file)
   try {
     db.exec('PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=0')
     if (!exists) {
@@ -104,10 +132,12 @@ interface StampEdit {
 }
 
 export class Continuity {
-  readonly #witness: DatabaseSync
+  readonly #ledger: StoreFile
+  readonly #witness: StoreFile
   readonly #slot: string | 1
-  constructor(dir: string, ledger: DatabaseSync, initial: string, fresh: boolean,
+  constructor(dir: string, ledger: StoreFile, initial: string, fresh: boolean,
     shared?: { name: string; slot: string }) {
+    this.#ledger = ledger
     this.#slot = shared?.slot ?? 1
     const schema = shared
       ? 'CREATE TABLE witness(singleton TEXT PRIMARY KEY, stamp TEXT NOT NULL) STRICT'
@@ -120,6 +150,10 @@ export class Continuity {
     } catch (error) { this.close(); throw error }
   }
   close() { this.#witness.close() }
+  verifyFiles() {
+    this.#ledger.verifyFile()
+    this.#witness.verifyFile()
+  }
 
   #stamp() {
     const row = one<{ stamp: string }>(this.#witness, 'SELECT stamp FROM witness WHERE singleton=?', this.#slot)
@@ -127,6 +161,7 @@ export class Continuity {
     return row.stamp
   }
   #align(ledger: DatabaseSync) {
+    this.verifyFiles()
     const tip = one<{ current: string; previous: string | null }>(ledger,
       'SELECT current,previous FROM continuity WHERE singleton=1')
     check(tip?.current, 'MISSING_CONTINUITY')
@@ -168,6 +203,7 @@ export class Continuity {
         check(one(db, 'SELECT 1 FROM continuity WHERE singleton=1 AND current=? AND previous=?',
           next, previous), 'CONTINUITY_MISMATCH')
       }
+      this.verifyFiles()
       return value
     }, false, protect)
     // Return only after the independent witness confirms this exact commit.

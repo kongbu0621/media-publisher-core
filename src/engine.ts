@@ -88,11 +88,19 @@ export class Publisher {
   #open() {
     requireThat(!this.#closing && !this.#deciding && !this.#syncing, 'CONTROLLER_UNAVAILABLE')
   }
+  /** File identities only. Safe inside a local host's current() callback. */
+  assertStorage(): void {
+    requireThat(!this.#closing, 'CONTROLLER_UNAVAILABLE')
+    this.#store.verifyFiles()
+  }
   #access(request: string, purpose: 'READ' | 'STOP' | 'REPORT') {
     // No callback may enter between testing and reserving an active slot,
     // or start closing the controller before that slot is visible.
     this.#deciding = true
-    try { access(this.#host, request, purpose) }
+    try {
+      access(this.#host, request, purpose)
+      this.#store.verifyFiles()
+    }
     finally { this.#deciding = false }
   }
   recover() {
@@ -199,6 +207,7 @@ export class Publisher {
       const expected = new Set(ids)
       requireThat(expected.size === ids.length, 'REQUEST_INDEX_MISMATCH')
       for (const request of ids) access(this.#host, request, 'READ')
+      this.#store.verifyFiles()
       const db = this.#store.db
       transaction(db, () => {
         for (const row of db.prepare('SELECT request FROM commands').iterate())

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { copyFileSync, renameSync, existsSync } from 'node:fs'
+import { copyFileSync, renameSync, existsSync, linkSync, unlinkSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { digest } from '@kongbu0621/media-platform-specs'
@@ -8,6 +8,74 @@ import { Publisher, inspect } from '../dist/engine.js'
 import { SimulatedHost } from '../dist/simulation.js'
 import { input, media } from '../examples/local.mjs'
 import { rig, event, follow, grant } from './support.mjs'
+
+for (const role of ['controller', 'execution', 'continuity', 'host', 'source', 'receiver', 'simulation-progress']) {
+  test('T13 replacing a live database during materialization blocks delivery: ' + role, async t => {
+    let accepted = 0
+    const { p, register, dir } = rig(t, { platform: { accepted: () => { accepted++ } } })
+    const [a] = register()
+    const file = join(dir, role + '.sqlite')
+    const pending = p.run(a.targetId, 0)
+    renameSync(file, file + '.original')
+    try {
+      copyFileSync(file + '.original', file)
+      const [outcome] = await Promise.allSettled([pending])
+      assert.equal(accepted, 0)
+      assert.equal(outcome.status, 'rejected')
+    } finally { renameSync(file + '.original', file) }
+    assert.throws(() => p.recover(), /STORE_REPLACED/)
+  })
+}
+
+for (const cut of ['dispatch', 'receipt']) {
+  test('T13 T38 control file changed in the final host sample at ' + cut, async t => {
+    let armed = false, changed = false, calls = 0
+    const { p, host, adapter, dir, register } = rig(t, { host: { clock: () => {
+      if (armed && !changed) {
+        renameSync(file, file + '.moved')
+        changed = true
+        copyFileSync(file + '.moved', file)
+      }
+      return 100
+    } } })
+    const file = join(dir, 'controller.sqlite')
+    const [a] = register()
+    const decide = host.decide.bind(host)
+    host.decide = (q, apply) => {
+      decide(q, apply)
+      if (q.point === 'DELIVER' && calls === Number(cut === 'receipt')) armed = true
+    }
+    const perform = adapter.perform.bind(adapter)
+    adapter.perform = (...args) => { calls++; return perform(...args) }
+    try {
+      const [outcome] = await Promise.allSettled([p.run(a.targetId, 0)])
+      assert.equal(changed, true)
+      assert.equal(outcome.status, 'rejected')
+      assert.equal(calls, Number(cut === 'receipt'))
+      assert.deepEqual(adapter.hits(), [])
+    } finally { if (changed) renameSync(file + '.moved', file) }
+  })
+}
+
+for (const fault of ['missing', 'hardlink', 'symlink']) {
+  test('T13 a live control file must stay unique and canonical: ' + fault, async t => {
+    const { p, dir } = rig(t)
+    const file = join(dir, 'controller.sqlite')
+    const other = file + '.other'
+    p.assertStorage()
+    if (fault === 'hardlink') linkSync(file, other)
+    else {
+      renameSync(file, other)
+      if (fault === 'symlink') symlinkSync(other, file)
+    }
+    try { assert.throws(() => p.assertStorage(), /STORE_REPLACED/) }
+    finally {
+      if (fault === 'hardlink') unlinkSync(other)
+      else renameSync(other, file)
+    }
+    assert.throws(() => p.assertRequestIndex([]), /STORE_REPLACED/)
+  })
+}
 
 for (const mode of ['DIRECT', 'LOST', 'MANUAL', 'STAGED', 'CANCEL']) {
   test('T13 T65 older execution file from the same instance cannot replay ' + mode, async t => {

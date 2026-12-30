@@ -23,6 +23,7 @@ const adapter = new SimulatedPlatform('test')
 const host = new SimulatedHost('test', adapter)
 const opts: Options = { directory: 'test', host, adapter, media }
 const p = new Publisher(opts)
+const liveStorage: void = p.assertStorage()
 const plan = createPlan(input)
 const approval = approvalFor('req', 'approval', plan, 0, 200, 'me', 'ref')
 host.approve(plan, approval)

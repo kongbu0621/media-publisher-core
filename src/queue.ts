@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { chainSchema, check, Continuity, database, isolatedChange, one, transaction, type Protection } from './sqlite.js'
+import { chainSchema, check, Continuity, database, isolatedChange, one, transaction, type Protection, type StoreFile } from './sqlite.js'
 
 type Role = 'host' | 'source' | 'receiver'
 
@@ -86,7 +86,7 @@ function queueChange(db: DatabaseSync, role: Role, previous: string, edit?: Queu
 }
 
 export class SimulationStore {
-  readonly db: DatabaseSync
+  readonly db: StoreFile
   readonly #progress: Continuity
   readonly #role: Role
   readonly fresh: boolean
@@ -122,6 +122,7 @@ export class SimulationStore {
       } catch (error) { this.#progress.close(); throw error }
     } catch (error) { this.db.close(); throw error }
   }
+  verifyFiles() { this.#progress.verifyFiles() }
   snapshot<T>(read: (stamp: string) => T) { return this.#progress.snapshot(this.db, read) }
   #admitting = false
   progress() {

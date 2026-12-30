@@ -71,6 +71,7 @@ export function stopOwner(host: Host, item: Withdrawal) {
   return proof.storeId
 }
 interface LocalAuthority {
+  verifyFiles(): void
   preflight(root: string): void
   select(store: string, empty: boolean): string
   paired(store: string): string

@@ -6,6 +6,10 @@ import assert from 'node:assert/strict'
 
 // Independent compiled copies. Only a failing assertion kills a mutation.
 const mutations = [
+  ['sqlite', 'current.ino === this.#opened.ino', 'true', 'continuity', 'during materialization blocks delivery: controller'],
+  ['sqlite', 'this.#failed = true;', 'void 0;', 'continuity', 'must stay unique and canonical: missing'],
+  ['decision', 'store.ready(term);\n                    accept.commit();', 'accept.commit();',
+    'continuity', 'final host sample at receipt'],
   ['host', 'complete(receiver, events, true);', 'void 0;', 'custody', 'wrapped empty Sender'],
   ['ledger', "check(one(db, 'SELECT 1 FROM execution_intent WHERE singleton=1 AND seal=?', seal), 'EXECUTION_MISMATCH');",
     'void 0;', 'pairing-intent', 'interrupted host pin'],
@@ -32,7 +36,7 @@ const mutations = [
   ['ports', "proof.host === host, 'UNCOORDINATED_RECEIVER'", "true, 'UNCOORDINATED_RECEIVER'", 'authority' , 'matched ledger still requires original host object receipt'],
   ['ports', '!admission && !authorities.has(host)', '!admission', 'commit-live', 'live DIRECT dispatch copied'],
   ['decision', 'attest();\n            store.ready(term);', 'store.ready(term);', 'commit-live', 'live STAGED receipt account'],
-  ['decision', 'finishDecision(host, challenge, options.accept);', 'if (options.accept) finishDecision(host, challenge, options.accept);',
+  ['decision', 'finishDecision(host, challenge, accept &&', 'if (accept) finishDecision(host, challenge, accept &&',
     'commit-live', 'live MANUAL dispatch revoked'],
   ['host', 'this.#decisionTime(epoch, { last: sampled })', 'sampled', 'commit-live', 'live DIRECT receipt offline'],
   ['host', 'if (end > sampled)', 'if (false)', 'commit-live', 'live LOOKUP receipt approval'],

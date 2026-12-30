@@ -69,7 +69,17 @@ export function decide<T>(host: Host, store: Ledger, adapter: Adapter, term: str
     if (final) {
       attest()
       store.ready(term)
-      finishDecision(host, challenge, options.accept)
+      // The last clock/current callbacks still run inside finishDecision.
+      // Check the files again after them, before either observable effect.
+      const accept = options.accept
+      finishDecision(host, challenge, accept && {
+        receiver: accept.receiver,
+        commit() {
+          store.ready(term)
+          accept.commit()
+        }
+      })
+      if (!accept) store.ready(term)
     } else store.ready(term)
   } finally { open = false }
   return result!

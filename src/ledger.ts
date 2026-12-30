@@ -1,7 +1,7 @@
 import { localAuthority } from './ports.js'
 import { randomUUID } from 'node:crypto'
-import { DatabaseSync } from 'node:sqlite'
-import { closeSync, existsSync, openSync, realpathSync, statSync } from 'node:fs'
+import type { DatabaseSync } from 'node:sqlite'
+import { closeSync, existsSync, openSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { digest } from '@kongbu0621/media-platform-specs'
@@ -9,7 +9,7 @@ import { freeze, id, integer, key, Refusal, requireThat, syncResult, verifyComma
 import type { Action, Command, PlannedTarget, RemoteObject, TargetKey } from './contract.js'
 import type { Receipt } from './events.js'
 import { issued, negative, nextAction, project, releaseConflict, stoppedState, stopping, transferable } from './state.js'
-import { all, chainSchema, change, check, Continuity, database, directory, one, scopedChange, transaction } from './sqlite.js'
+import { all, chainSchema, change, check, Continuity, database, directory, one, scopedChange, StoreFile, transaction } from './sqlite.js'
 
 export { issued }
 
@@ -352,8 +352,9 @@ export class Ledger {
   readonly identity: string
   readonly root: string
   #hostId?: string
-  readonly db: DatabaseSync
-  readonly #lock: DatabaseSync
+  readonly db: StoreFile
+  readonly #lock: StoreFile
+  #local: ReturnType<typeof localAuthority>
   readonly #continuity: Continuity
   term: string | undefined
   constructor(path: string, initialize: boolean) {
@@ -368,10 +369,9 @@ export class Ledger {
       check(initialize && !existsSync(file) && !existsSync(join(dir, 'continuity.sqlite')), 'MISSING_STORE')
       closeSync(openSync(lock, 'wx', 0o600))
     } else {
-      check(realpathSync(lock) === lock && statSync(lock).nlink === 1, 'ALIASED_STORE')
       check(existsSync(file), 'MISSING_STORE')
     }
-    this.#lock = new DatabaseSync(lock)
+    this.#lock = new StoreFile(lock)
     try {
       if (fresh) transaction(this.#lock, () => {
         this.#lock.exec(identitySchema)
@@ -409,7 +409,8 @@ export class Ledger {
     const prior = one(this.db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='execution_authority'")
       ? this.#anchor() : null
     const empty = !one(this.db, 'SELECT 1 FROM commands LIMIT 1')
-    const local = localAuthority(host)
+    const local = this.#local = localAuthority(host)
+    this.verifyFiles()
     const intent = one(this.db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='execution_intent'")
     let selected: string | undefined
     if (!prior && (local || intent)) {
@@ -442,7 +443,13 @@ export class Ledger {
     if (local) check(local.paired(this.identity) === pinned, 'EXECUTION_MISMATCH')
     this.#hostId = pinned
   }
+  verifyFiles() {
+    this.#lock.verifyFile()
+    this.#continuity.verifyFiles()
+    this.#local?.verifyFiles()
+  }
   bound() {
+    this.verifyFiles()
     check(this.#lock.isTransaction && this.#hostId && this.#anchor() === this.#hostId &&
       one<{id:string}>(this.db, 'SELECT id FROM store_identity WHERE singleton=1')?.id === this.identity, 'EXECUTION_MISMATCH')
   }
@@ -459,7 +466,10 @@ export class Ledger {
   }
   write<T>(fn: (db: DatabaseSync) => T): T {
     check(this.#lock.isTransaction, 'NO_CONTROL')
-    try { return this.#continuity.write(this.db, fn) }
+    try {
+      this.verifyFiles()
+      return this.#continuity.write(this.db, fn)
+    }
     catch (error) {
       if (!(error instanceof Refusal)) this.term = undefined
       throw error

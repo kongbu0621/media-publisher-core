@@ -9,6 +9,8 @@
 
 ## 正式代码验证
 
+α26 沿用 Quality α16、Specs α17 和 Scope 0.1.0。[连续性测试](../test/continuity.test.mjs)在读取素材时逐个替换七个主文件，并从宿主最后一次采样回调替换控制文件，分别记录适配器调用数和接收数。再验证缺失、硬链接、符号链接及放回原件时的行为。用 α12 至 α25 的已构建目录分别运行 [升级脚本](../test/upgrade.mjs)，新增来源 α25 `1be6796`。
+
 α25 使用 Quality α16、Specs α17 和 Scope 0.1.0。[媒体回归](../test/media-contract.test.mjs)将视频与音轨分别设为启动失败，再把音轨改为实际解码失败，验证两端批准均被拒绝，查询判定保持独立。分别以 α12 至 α24 的已构建仓库目录运行 [升级脚本](../test/upgrade.mjs)，新增来源 α24 `8e97cc6` 配套 Quality α15 和 Specs α16。
 
 α24 使用 Quality α15、Specs α16 和 Scope 0.1.0。[目标回归](../test/media-contract.test.mjs)让同一视频分别按显示尺寸、编码尺寸判定。准备 α12 至 α23 各自的源码和匹配依赖，在当前仓运行 `node test/upgrade.mjs <旧版已构建的仓库目录>`。α23（`9f2afe9`，配 Quality α14、Specs α15）还自动运行[旧视频计划回归](../test/upgrade-display.mjs)，用旧代码写入三种模式的数据库，重开检查计划、已接收对象、撤销和结果核对。

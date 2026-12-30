@@ -188,6 +188,11 @@ export class SimulatedHost implements Host {
     }
     bindAuthority(this, {
       preflight,
+      verifyFiles: () => {
+        this.#host.verifyFiles()
+        this.#source.verifyFiles()
+        this.#receiver?.verifyFiles()
+      },
       beginSync: () => { this.#synced = false },
       checkInbox: events => {
         check(this.#synced, 'INCOMPLETE_SYNC')

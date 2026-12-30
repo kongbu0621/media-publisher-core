@@ -1,5 +1,14 @@
 # P0b-R 验收记录
 
+## α26 运行中的数据库文件被替换
+
+2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α16 `22c4133`、Specs α17 `24a7012`、Scope 0.1.0。`npm test` 通过 912 项，失败、取消和跳过均为零。`npm run test:pack` 独立安装、类型、预演和恢复通过。
+
+- **替换回归**　[连续性测试](../test/continuity.test.mjs)在独立临时目录逐个移走七份 SQLite 主文件并在原路径放置等内容副本。α25 每例仍接收一次，α26 每例接收零次。原件放回后同一实例仍拒绝恢复。另测控制文件丢失、增加硬链接和改用符号链接。
+- **最后一次采样**　在宿主返回后，从最后的时钟回调更换控制文件。α25 的发送和接收两条路径都成功返回。α26 发送前替换时适配器调用零次，接收前替换时调用一次，两种情况接收均为零。
+- **升级**　[升级脚本](../test/upgrade.mjs)对 α12 至 α25 十四版逐一验证接收前后中断、异路径拒绝及原位恢复。总接收数分别为 1 和 2。α23 的三种旧视频计划重放、停止与查证通过。
+- **时序与故障**　`npm run test:matrix` 通过 1,227 种执行顺序。`npm run test:mutations` 检出 263 个运行时变异，包括移除 inode 比较、允许失效连接重新通过，以及跳过接收前的最后核对。另以 `node test/backlog.mjs --one <场景> 128` 运行 normal、reverse、duplicate、late、conflict、unknown 和 retained，断言均通过。
+
 ## α25 未启动的解码器与真实解码错误
 
 2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α16 `22c4133`、Specs α17 `24a7012`、Scope 0.1.0。`npm test` 通过 900 项，`npm run test:pack` 独立安装、类型、预演和恢复通过。
