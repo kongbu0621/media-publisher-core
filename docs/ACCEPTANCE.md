@@ -1,5 +1,13 @@
 # P0b-R 验收记录
 
+## α24 旋转证据与旧计划
+
+2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α15 `05b7867`、Specs α16 `b2f15ec`、Scope 0.1.0。`npm test` 通过 899 项，`npm run test:matrix` 通过 1,227 种执行顺序，`npm run test:mutations` 检出 260 个运行时变异。
+
+- [正式计划](../test/media-contract.test.mjs)中，旧 WebM 报告让两个目标待核对。重检后按各自口径判定，只有显示宽度超限的目标受阻。
+- [升级测试](../test/upgrade.mjs)从 α12 至 α23 十二版依次模拟接收前后中断。异路径拒绝，原位恢复的接收数分别为 1 和 2。
+- [α23 视频历史](../test/upgrade-display.mjs)覆盖直接提交、分步上传和人工交接。旧请求重放保留摘要，已上传对象仍可见。新批准和继续发送均被拒绝，撤销和丢回复后的核对成功，模拟端接收记录未增加。
+
 ## α23 共享封面与无关目标
 
 2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α14 `7c35f20`、Specs α15 `78b6afc`、Scope 0.1.0。`npm test` 通过 898 项。独立安装、类型、预演和恢复通过。

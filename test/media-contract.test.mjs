@@ -29,6 +29,29 @@ test('T02 T04 obsolete inspection cannot become a formal plan or an approval', t
   assert.equal(adapter.hits().length, 0)
 })
 
+test('T02 T04 fresh WebM evidence restores only targets within their own dimension limits', () => {
+  const data = input()
+  const { report } = data.video
+  report.format = 'matroska,webm'
+  delete report.containerIntegrity
+  const [display, encoded] = data.targets
+  display.profile.dimensions = { basis: 'DISPLAY', maxWidth: 120, maxHeight: 160 }
+  encoded.profile.dimensions = { basis: 'ENCODED', maxWidth: 120, maxHeight: 160 }
+  const stale = createPlan(data)
+  assert.equal(stale.state, 'BLOCKED')
+  for (const { decision } of stale.targets) {
+    assert.equal(decision.actions.UPLOAD, 'UNRESOLVED')
+    assert.ok(decision.issues.some(i => i.path === 'video.report.videoDisplayVersion'))
+  }
+  report.videoDisplayVersion = 1
+  Object.assign(report.streamInventory[0], { rotation: 90, displayWidth: 160, displayHeight: 120 })
+  const checked = createPlan(data)
+  assert.deepEqual(checked.targets.map(t => t.decision.state), ['BLOCK', 'ALLOW'])
+  assert.equal(checked.targets[0].decision.issues[0].path, 'video.report.streamInventory[0].displayWidth')
+  display.profile.dimensions.maxWidth = 160
+  assert.equal(createPlan(data).state, 'READY')
+})
+
 test('T02 T04 formal decisions locate a selection error separately from a conflicting report', () => {
   const data = input()
   data.video.primary = 1
