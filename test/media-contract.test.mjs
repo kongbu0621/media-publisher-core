@@ -52,6 +52,39 @@ test('T02 T04 fresh WebM evidence restores only targets within their own dimensi
   assert.equal(createPlan(data).state, 'READY')
 })
 
+test('T02 T04 failed decoder starts leave a legacy DECODE plan pending without disabling queries', t => {
+  const { host, adapter } = rig(t)
+  const data = input()
+  for (const target of data.targets) target.capabilities.requireQuery = true
+  const { report } = data.video
+  Object.assign(report, { status: 'INVALID', reason: 'DECODE' })
+  const [video] = report.streamInventory
+  delete video.geometryFrames
+  report.streamInventory.push({
+    ...video, index: 1, kind: 'audio', codec: 'aac', width: null, height: null,
+    pixelAspect: null, displayWidth: null, displayHeight: null, timeBase: '1/44100'
+  })
+  const [first] = report.checkedStreams
+  Object.assign(first, { status: 'INCOMPLETE', reason: 'TOOL_UNAVAILABLE', frames: 0, exitCode: null, range: null })
+  report.checkedStreams.push({ ...first, index: 1 })
+
+  for (const expected of ['UNRESOLVED', 'BLOCK']) {
+    if (expected === 'BLOCK')
+      Object.assign(report.checkedStreams[1], { status: 'INVALID', reason: 'DECODE_ERROR', exitCode: 1 })
+    const plan = createPlan(data)
+    assert.equal(plan.state, 'BLOCKED')
+    for (const { decision } of plan.targets) {
+      assert.equal(decision.state, expected)
+      assert.equal(decision.actions.UPLOAD, expected)
+      assert.equal(decision.actions.SUBMIT, expected)
+      assert.equal(decision.actions.QUERY, 'ALLOW')
+    }
+    const approval = approvalFor('decode', expected, plan, 1, 200, 'user', 'ref')
+    assert.throws(() => host.approve(plan, approval), /UNAPPROVABLE_PLAN/)
+  }
+  assert.equal(adapter.hits().length, 0)
+})
+
 test('T02 T04 formal decisions locate a selection error separately from a conflicting report', () => {
   const data = input()
   data.video.primary = 1

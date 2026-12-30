@@ -1,5 +1,13 @@
 # P0b-R 验收记录
 
+## α25 未启动的解码器与真实解码错误
+
+2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α16 `22c4133`、Specs α17 `24a7012`、Scope 0.1.0。`npm test` 通过 900 项，`npm run test:pack` 独立安装、类型、预演和恢复通过。
+
+- [媒体契约回归](../test/media-contract.test.mjs)给双轨报告保留旧版 `DECODE` 标签。两轨未启动时上传、提交均为 `UNRESOLVED`。音轨实际解码失败时两项均为 `BLOCK`。两端查询权限独立，两种计划都不能获批，接收数为零。
+- [升级测试](../test/upgrade.mjs)从 α12 至 α24 十三版逐一模拟接收前后中断。副本移至异路径时拒绝，原位恢复总接收数分别为 1 和 2。α23 的三种旧视频计划仍可重放、撤销及核对。
+- `npm run test:matrix` 通过 1,227 种执行顺序，`npm run test:mutations` 检出 260 个运行时变异。
+
 ## α24 旋转证据与旧计划
 
 2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α15 `05b7867`、Specs α16 `b2f15ec`、Scope 0.1.0。`npm test` 通过 899 项，`npm run test:matrix` 通过 1,227 种执行顺序，`npm run test:mutations` 检出 260 个运行时变异。

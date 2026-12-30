@@ -6,6 +6,8 @@ Node.js 24，ESM。根入口保留 P0a 的 `plan`、`comparePreview` 和 `simula
 
 ## 能力与显示边界
 
+- 自 α25 起，旧报告标为 `DECODE` 但所有解码器均未启动时，`decision.actions.UPLOAD` 为 `UNRESOLVED`，`video.report.reason` 提示 `CONFLICTING_REPORT`。请重检，不要把整批 `BLOCKED` 直接显示为素材损坏。
+
 - 自 α24 起，旧 MKV 或 WebM 报告使 `createPlan` 返回 `BLOCKED`，问题位于 `video.report.videoDisplayVersion`。旧批准重放不恢复执行权限。`run` 和 `beginHandoff` 遇到 `MEDIA_RECHECK_REQUIRED` 时，先核对已接收对象，按需停止旧目标，再用重检结果重新审阅和批准。丢回复的目标仍可 `reconcile`。
 
 - 自 α23 起，`createPlan` 即使已有被阻断或待核对的目标，也会比较其他目标的有效封面。捕获 `CONFLICTING_COVER` 后请按原件和检测环境重新核对，不能靠跳过无关账号排除冲突。单份报告失效时通过对应目标的 `decision.issues` 查看原因。
