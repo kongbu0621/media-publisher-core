@@ -1,5 +1,13 @@
 # P0b-R 验收记录
 
+## α22 清理时取消与历史恢复
+
+2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α13 `9cb61de`、Specs α14 `e118aaf`、Scope 0.1.0。`npm test` 通过 896 项，`npm run test:pack` 独立安装、类型、预演与恢复通过。
+
+- 工作台 `test/contracts.test.mjs` 让探测工具不可用，在清理快照时取消。报告中的原故障不构成交付依据，正式计划为 `BLOCKED`，目标判定与规格库一致。
+- [升级回归](../test/upgrade.mjs)用 α12 至 α21 的十个独立旧版本，分别在接收前、接收后中断。异路径副本拒绝，原位恢复总接收数分别为 1 和 2，没有重复接收。
+- `npm run test:matrix` 通过 1,227 种执行顺序，`npm run test:mutations` 检出 260 个运行时变异。
+
 ## α21 正式计划的证据问题定位
 
 2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α12 `be8a9ca`、Specs α13 `f5ef869`、Scope 0.1.0。`npm test` 通过 896 项，`npm run test:pack` 的独立安装、消费端类型、预演和恢复均通过。
