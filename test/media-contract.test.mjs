@@ -115,3 +115,50 @@ test('T02 T04 renumbering the only image stream cannot separate conflicting shar
     }
   }
 })
+
+test('T02 T04 another blocked or unresolved account cannot hide a shared cover conflict', () => {
+  for (const kind of ['orientation', 'index', 'aspect']) {
+    const data = input()
+    const [a, b] = data.targets
+    b.cover = structuredClone(a.cover)
+    const { report } = b.cover
+    if (kind === 'orientation') report.streamInventory[0].rotation = 180
+    if (kind === 'index') b.cover.primary = report.streamInventory[0].index = report.checkedStreams[0].index = 1
+    if (kind === 'aspect') {
+      for (const [target, pixelAspect] of [[a, '2:1'], [b, '3:1']])
+        Object.assign(target.cover.report.streamInventory[0], { pixelAspect, displayWidth: null, displayHeight: null })
+    }
+    const other = structuredClone(a)
+    delete other.cover
+    other.capabilities.stableAccountId = other.capabilities.account.scope.stableAccountId = 'another'
+    for (const support of ['UNSUPPORTED', 'UNKNOWN']) {
+      other.capabilities.account.supports.SUBMIT = support
+      assert.equal(createPlan({ ...data, targets: [other] }).state, 'BLOCKED')
+      for (const targets of [[b, other, a], [other, a, b]])
+        assert.throws(() => createPlan({ ...data, targets }), /CONFLICTING_COVER/, kind)
+    }
+    b.profile.cover.maxWidth = 1
+    assert.throws(() => createPlan(data), /CONFLICTING_COVER/, kind)
+  }
+})
+
+test('T02 T04 only verified cover facts participate in cross-account checks', () => {
+  for (const edit of [
+    r => delete r.imageCheckVersion,
+    r => { r.status = 'CANCELLED'; r.reason = 'ABORTED' },
+    // An inspection reason can have the same text as a platform limit code.
+    r => { r.status = 'INCOMPLETE'; r.reason = 'LIMIT' },
+  ]) {
+    const data = input()
+    const [a, b] = data.targets
+    b.cover = structuredClone(a.cover)
+    const { report } = b.cover
+    Object.assign(report.streamInventory[0], { rotation: 180, width: 121, displayWidth: 121 })
+    edit(report)
+    for (const targets of [[a, b], [b, a]]) {
+      const plan = createPlan({ ...data, targets })
+      assert.equal(plan.state, 'BLOCKED')
+      assert.deepEqual(plan.targets.map(t => t.decision.state), ['ALLOW', 'UNRESOLVED'])
+    }
+  }
+})

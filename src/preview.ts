@@ -110,11 +110,15 @@ function snapshot(input: PreviewInput): PreviewInput {
 
 // Compare only file facts supported by Specs, independent of platform limits
 // or capability verdicts. A disputed input cannot invalidate another card.
-function supportedCover({ cover, decision }: PreviewCard): AssetReference[] {
-  if (!cover || decision.issues.some(({ path, code }) =>
-    (path === 'cover' || path.startsWith('cover.')) &&
-    !['LIMIT', 'DIMENSION_UNKNOWN', 'UNKNOWN_RULE'].includes(code))) return []
-  return [cover]
+function supportedCover({ decision }: PreviewCard) {
+  return decision.issues.every(({ path, code }) => {
+    if (path === 'cover') return code === 'DIMENSION_UNKNOWN' || code === 'UNKNOWN_RULE'
+    if (!path.startsWith('cover.')) return true
+    // A report's failure reason can also be named LIMIT. Only a finding
+    // about an actual dimension leaves the other file facts usable.
+    return (path.endsWith('.width') || path.endsWith('.height')) &&
+      (code === 'LIMIT' || code === 'DIMENSION_UNKNOWN')
+  })
 }
 
 function checkSharedCovers(covers: readonly AssetReference[]) {
@@ -139,10 +143,20 @@ function checkSharedCovers(covers: readonly AssetReference[]) {
 function project({ video, targets }: PreviewInput, asOf: number, decide = evaluate): Preview {
   const videoRef = reference(video, 'VIDEO')
   const ids = new Set<string>()
+  const references: AssetReference[] = []
+  const verified: Asset[] = []
   const cards = targets
-    .map((target) => cardFor(target, video, asOf, ids, decide))
+    .map((target) => {
+      const card = cardFor(target, video, asOf, ids, decide)
+      if (target.cover && card.cover && supportedCover(card)) {
+        references.push(card.cover)
+        if (decide === evaluateVerified) verified.push(target.cover)
+      }
+      return card
+    })
     .sort((a, b) => compare(a.platform, b.platform) || compare(a.stableAccountId, b.stableAccountId))
-  checkSharedCovers(cards.flatMap(supportedCover))
+  checkSharedCovers(references)
+  if (verified.length > 1) checkDirections(verified)
   const content = {
     schema: 'PreviewPlan/v1',
     mode: 'LOCAL_ONLY',
@@ -233,8 +247,5 @@ export function assertSharedCovers(covers: readonly Asset[]): void {
 
 export function forDelivery(input: PreviewInput): Preview {
   const data = snapshot(input)
-  const preview = project(data, data.asOf, evaluateVerified)
-  if (preview.targets.every(t => t.decision.state === 'ALLOW'))
-    checkDirections(data.targets.flatMap(t => t.cover ? [t.cover] : []))
-  return preview
+  return project(data, data.asOf, evaluateVerified)
 }

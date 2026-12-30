@@ -1,5 +1,13 @@
 # P0b-R 验收记录
 
+## α23 共享封面与无关目标
+
+2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α14 `7c35f20`、Specs α15 `78b6afc`、Scope 0.1.0。`npm test` 通过 898 项。独立安装、类型、预演和恢复通过。
+
+- [正式计划回归](../test/media-contract.test.mjs)验证相同封面的方向、唯一流号和像素宽高比冲突。增加受阻或待核对的账号、调换顺序或改变单端尺寸上限，仍应报 `CONFLICTING_COVER`。过时、取消或未完成的封面证据只影响对应目标，整批不可批准。
+- [升级回归](../test/upgrade.mjs)对 α12 至 α22 十一版分别模拟接收前后中断。异路径拒绝，原位恢复总接收数分别为 1 和 2，没有重复接收。
+- `npm run test:matrix` 通过 1,227 种执行顺序，`npm run test:mutations` 检出 260 个运行时变异。
+
 ## α22 清理时取消与历史恢复
 
 2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α13 `9cb61de`、Specs α14 `e118aaf`、Scope 0.1.0。`npm test` 通过 896 项，`npm run test:pack` 独立安装、类型、预演与恢复通过。
