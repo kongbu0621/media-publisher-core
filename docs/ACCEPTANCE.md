@@ -1,5 +1,14 @@
 # P0b-R 验收记录
 
+## α20 恢复时中断旧读取
+
+2026-12-30 在 Linux、Node.js 24.24.0 下用独立目录执行 `npm ci --offline`，配套 Quality α11 `4661b2f`、Specs α12 `93dc954`、Scope 0.1.0。`npm test` 通过 895 项，`npm run test:pack` 的独立安装、类型、预演和恢复均通过。
+
+- [读取回归](../test/reader-admission.test.mjs)复现旧调用在领取前等待中断，恢复后仍占用目标的情况。新增四项用例覆盖访问素材端口时同步恢复、异步打开或读取期间恢复以及恢复本身失败。核对未领取时目标未变、已打开的读取器释放一次、旧调用无接收。恢复成功且原调用结束后重试，接收一次。
+- [升级回归](../test/upgrade.mjs)分别从 α12 至 α19 八版启动，在接收前后两处中断。异路径副本均拒绝，原位恢复后总接收数分别为 1 和 2，未重复接收。
+- `npm run test:matrix` 通过 1,227 种执行顺序。`npm run test:mutations` 首次在整组基准 60 秒上限处中止。单独为整组基准设置 180 秒上限并报告子进程错误，单项变异仍限 60 秒。重跑基准通过，260 个运行时变异全部检出。
+- Studio 联测在视频和音轨均有完整解码记录时模拟最终读取失败。Quality 和 Specs 均给出 `UNRESOLVED`，正式计划为 `BLOCKED`。
+
 ## α19 解码证据与恢复
 
 2026-12-30 在 Linux、Node.js 24.24.0 下用独立目录执行 `npm ci --offline`，配套 Quality α10 `6f70bdb`、Specs α11 `fa21c3c`、Scope 0.1.0。`npm test` 通过 891 项，`npm run test:pack` 完成独立安装、声明、预演和恢复验证。

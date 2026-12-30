@@ -10,7 +10,7 @@ import { grant, rig } from './support.mjs'
 // A lazy port may synchronously notify its owner during method resolution.
 // If a new reader then subscribes to an already-fired abort it could stall
 // shutdown. Release that simulated stall before checking the counterexample.
-for (const method of ['open', 'read']) for (const stop of ['cancel', 'withdraw', 'close']) {
+for (const method of ['open', 'read']) for (const stop of ['cancel', 'withdraw', 'close', 'recover']) {
   test('T09 T22 T42 stop while resolving ' + method + ' cannot start a new borrow ' + stop, async t => {
     const rescue = Promise.withResolvers()
     const calls = []
@@ -18,6 +18,7 @@ for (const method of ['open', 'read']) for (const stop of ['cancel', 'withdraw',
     const notify = AsyncLocalStorage.bind(() => {
       if (stop === 'cancel') p.cancel(a.targetId, 0)
       else if (stop === 'withdraw') p.withdraw(...args, a)
+      else if (stop === 'recover') p.recover()
       else p.close()
       stopped = true
     })
@@ -63,8 +64,54 @@ for (const method of ['open', 'read']) for (const stop of ['cancel', 'withdraw',
     const next = new Publisher(opts)
     try {
       next.recover()
-      assert.equal(next.target(a.targetId).stopped, stop !== 'close')
+      assert.equal(next.target(a.targetId).stopped, stop === 'cancel' || stop === 'withdraw')
     } finally { await next.close() }
+  })
+}
+
+for (const method of ['open', 'read']) {
+  test('T09 T22 T42 recovery interrupts a pending media ' + method + ' before claim', async t => {
+    const started = Promise.withResolvers()
+    let blocked = true, released = 0
+    const source = {
+      async open(file, signal) {
+        if (!blocked) return media.open(file)
+        const wait = () => new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          started.resolve(signal)
+        })
+        if (method === 'open') return wait()
+        return { read: wait, close() { released++ } }
+      }
+    }
+    const { p, host, adapter, register } = rig(t, { engine: { media: source } })
+    const data = input()
+    const manual = method === 'read'
+    if (manual) data.targets[0].mode = 'MANUAL'
+    const [a] = register(data)
+    const start = () => manual ? p.beginHandoff(a.targetId, 0) : p.run(a.targetId, 0)
+    const done = Promise.allSettled([start()])
+    const signal = await started.promise
+    if (manual) {
+      const sync = host.synchronize
+      host.synchronize = () => { throw Error('source unavailable') }
+      try { assert.throws(() => p.recover(), /source unavailable/) }
+      finally { host.synchronize = sync }
+    } else p.recover()
+    assert.equal(signal.aborted, true)
+    const [result] = await done
+    assert.equal(result.status, 'rejected')
+    assert.equal(result.reason, signal.reason)
+    assert.equal(released, Number(method === 'read'))
+    assert.deepEqual(p.target(a.targetId), a)
+    assert.equal(adapter.hits().length, 0)
+    blocked = false
+    if (manual) {
+      await assert.rejects(start(), /RECOVERY_REQUIRED/)
+      p.recover()
+    }
+    assert.equal((await start()).target.state, manual ? 'HANDOFF' : 'PUBLISHED')
+    assert.equal(adapter.hits().length, 1)
   })
 }
 

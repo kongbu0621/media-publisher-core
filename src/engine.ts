@@ -97,12 +97,13 @@ export class Publisher {
   }
   recover() {
     this.#open()
-    // Retire already dispatched calls before a new term can start, even
-    // if recovery fails. Earlier checkpoints still check their exact term.
+    // A pending media open/read can wait for abort before a claim exists.
+    // Retire those borrowers together with dispatched calls, even if
+    // recovery fails. Claimed, undispatched checkpoints check their term.
     this.#deciding = true
     try {
       this.#store.term = undefined
-      const pending = this.#bar(active => active.dispatched)
+      const pending = this.#bar(active => !active.claim || active.dispatched)
       for (const id of pending) this.#interrupt(id)
       this.#bound()
       this.#store.recover()

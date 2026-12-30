@@ -1,4 +1,4 @@
-// Exercise a real alpha.2 through alpha.18 database, without reproducing its schema in the test.
+// Exercise a real alpha.2 through alpha.19 database, without reproducing its schema in the test.
 // Usage: node test/upgrade.mjs /path/to/built/prior
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -18,7 +18,7 @@ const version = JSON.parse(readFileSync(join(prior,'package.json'))).version
 const legacy = version === '0.1.0-alpha.2'
 const renumbered = version === '0.1.0-alpha.4'
 const aspect = version === '0.1.0-alpha.5' || version === '0.1.0-alpha.6'
-const bound = ['0.1.0-alpha.13', '0.1.0-alpha.14', '0.1.0-alpha.15', '0.1.0-alpha.16', '0.1.0-alpha.17', '0.1.0-alpha.18'].includes(version)
+const bound = ['0.1.0-alpha.13', '0.1.0-alpha.14', '0.1.0-alpha.15', '0.1.0-alpha.16', '0.1.0-alpha.17', '0.1.0-alpha.18', '0.1.0-alpha.19'].includes(version)
 const paired = bound || version === '0.1.0-alpha.12'
 const modern = paired || ['0.1.0-alpha.7', '0.1.0-alpha.8', '0.1.0-alpha.9', '0.1.0-alpha.10', '0.1.0-alpha.11'].includes(version)
 assert.ok(legacy || version === '0.1.0-alpha.3' || renumbered || aspect || modern)

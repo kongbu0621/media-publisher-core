@@ -74,7 +74,8 @@ const mutations = [
     'receiver-once', 'queued response checks original title'],
   ['simulation', 'this.#accept(attempt, [], () => {', 'this.#store.write(() => {', 'receiver-final', 'receiver final lookup withdrawal'],
   ['engine', 'revoked.has(active.binding)', 'false', 'admission-window', 'buffered perform after withdrawals'],
-  ['engine', 'active => active.dispatched', '() => false', 'admission-window', 'independent decisions recovery failure'],
+  ['engine', 'active => !active.claim || active.dispatched', 'active => !active.claim', 'admission-window', 'independent decisions recovery failure'],
+  ['engine', 'active => !active.claim || active.dispatched', 'active => active.dispatched', 'reader-admission', 'recovery interrupts a pending media read'],
   ['engine', 'this.#withdrawing !== life.binding', 'true', 'admission-window', 'independent decisions during request'],
   ['engine', "WHERE id=? AND version=?', targetId, expected", "WHERE id=? AND ? IS NOT NULL', targetId, expected",
     'admission-window', 'predecessor bars buffered handoff'],
@@ -324,11 +325,13 @@ const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
 try {
   for (const path of ['test', 'examples', 'dist', 'package.json']) cpSync(path, join(dir, path), { recursive: true })
   symlinkSync(resolve('node_modules'), join(dir, 'node_modules'), 'junction')
-  const run = (args) => spawnSync(process.execPath, ['--test', '--test-reporter=spec', ...args], {
-    cwd: dir, encoding: 'utf8', timeout: 60000
+  const run = (args, timeout = 60000) => spawnSync(process.execPath, ['--test', '--test-reporter=spec', ...args], {
+    cwd: dir, encoding: 'utf8', timeout
   })
   const tests = files => [files].flat().map(file => 'test/' + file + '.test.mjs')
-  const baseline = run([...new Set(mutations.flatMap(m => tests(m[3])))])
+  // The baseline runs every affected suite, not a single targeted case.
+  const baseline = run([...new Set(mutations.flatMap(m => tests(m[3])))], 180000)
+  assert.ifError(baseline.error)
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr)
   for (const [module, from, to, file, pattern] of mutations) {
     const path = join(dir, 'dist', module + '.js')
