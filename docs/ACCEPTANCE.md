@@ -1,5 +1,13 @@
 # P0b-R 验收记录
 
+## α19 解码证据与恢复
+
+2026-12-30 在 Linux、Node.js 24.24.0 下用独立目录执行 `npm ci --offline`，配套 Quality α10 `6f70bdb`、Specs α11 `fa21c3c`、Scope 0.1.0。`npm test` 通过 891 项，`npm run test:pack` 完成独立安装、声明、预演和恢复验证。
+
+- 工作台将无效音轨和退出码矛盾的视频记录组合在同一报告。Quality 与 Specs 均为 `UNRESOLVED`，正式计划为 `BLOCKED`。不据此判定素材损坏。
+- [升级回归](../test/upgrade.mjs)从 α12 至 α18 七版分别模拟接收前、接收后中断。异路径副本均被拒绝。原位恢复后总接收数分别为 1 和 2，没有重复接收。
+- 以本次组合重跑 `npm run test:matrix` 和 `npm run test:mutations`，1,227 种执行顺序全部通过，259 个运行时变异全部检出。
+
 ## α18 清理失败与历史恢复
 
 2026-12-30 在 Linux、Node.js 24.24.0 的空目录中从缓存执行 `npm ci --offline`，配套 Quality α9 `8f069da`、Specs α10 `ee8a707`、Scope 0.1.0。`npm test` 通过 891 项。`npm run test:pack` 完成独立安装、类型、预演与恢复检查。
