@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { check } from '@kongbu0621/media-quality-core'
 import { assertSharedCovers } from '../dist/index.js'
 import { createPlan, approvalFor } from '../dist/engine.js'
 import { requireCurrentWrite } from '../dist/execution.js'
@@ -71,6 +72,7 @@ test('T02 T04 failed decoder starts leave a legacy DECODE plan pending without d
   for (const expected of ['UNRESOLVED', 'BLOCK']) {
     if (expected === 'BLOCK')
       Object.assign(report.checkedStreams[1], { status: 'INVALID', reason: 'DECODE_ERROR', exitCode: 1 })
+    assert.equal(check(report).state, expected)
     const plan = createPlan(data)
     assert.equal(plan.state, 'BLOCKED')
     for (const { decision } of plan.targets) {

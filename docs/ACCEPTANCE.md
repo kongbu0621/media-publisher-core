@@ -1,5 +1,13 @@
 # P0b-R 验收记录
 
+## α27 通用损坏检查与正式计划
+
+2026-12-30，Linux、Node.js 24.24.0，配套 Quality α17 `25dd8cc`、Specs α18 `2cde272` 和 Scope 0.1.0。`npm ci --offline` 及 `npm test` 通过 912 项，失败、取消和跳过均为零。`npm run test:pack` 独立安装、类型、预演和恢复通过。
+
+- [媒体契约回归](../test/media-contract.test.mjs)把检测库的通用检查与同一视频的正式计划对照。两轨均未启动时为 `UNRESOLVED`，另一轨实际解码失败时为 `BLOCK`。两种计划都拒绝批准，模拟接收数为零，查询能力仍为 `ALLOW`。
+- [升级脚本](../test/upgrade.mjs)从 α12 至 α26 十五版逐一验证接收前后中断、异路径拒绝及原位恢复。接收总数分别为 1 和 2。另复验 α23 的三种旧视频计划。
+- `npm run test:matrix` 通过 1,227 种执行顺序，`npm run test:mutations` 检出 263 个运行时变异。
+
 ## α26 运行中的数据库文件被替换
 
 2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α16 `22c4133`、Specs α17 `24a7012`、Scope 0.1.0。`npm test` 通过 912 项，失败、取消和跳过均为零。`npm run test:pack` 独立安装、类型、预演和恢复通过。

@@ -1,6 +1,6 @@
 # media-publisher-core
 
-**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.26 开发候选**
+**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.27 开发候选**
 
 把审阅过的计划拆成独立目标，在本机 SQLite 保存每次提交、撤销、平台回执和恢复依据。重启后能区分已发布、仍在审核、已停止后续步骤和结果未知。内置适配器只模拟本机接收，不连接真实平台。
 
@@ -17,6 +17,10 @@
 本机模拟接收端、来源和宿主把待办清单的摘要写入各自的提交标识。来源另存撤权暂停清单的摘要。若待办缺失或错位，`QUEUE_MISMATCH` 会阻止放行。先保留现场并核对原件，再执行恢复。详见[交接故障测试](test/queues.test.mjs)。
 
 引擎还会核对每条原始回执。即使最新查询省略了作品号，先前或迟到的作品关联仍会阻止错误接续。原件缺失或与绑定记录不符时，保留待办，先修复存储再恢复。详见[回执完整性测试](test/evidence.test.mjs)。
+
+## alpha.27 核对通用检查与计划判定
+
+配套 Quality α17、Specs α18。双轨解码器均未启动的旧报告须复检，另一轨确实解码失败则按损坏处理。两种情况均不能批准新提交，按原操作查证的能力单独判断。引擎执行流程与数据库格式不变。
 
 ## alpha.26 运行中的数据库被替换
 
@@ -104,8 +108,8 @@
 
 使用 Node.js 24 和 npm。将下列三个同级依赖按顺序放在本仓的相邻同名目录，在各自目录先运行 `npm ci` 和 `npm run build`。精确版本与验证基线如下。
 
-- [media-quality-core 0.1.0-alpha.16](https://github.com/kongbu0621/media-quality-core/tree/22c4133c53054f2bfa3471bdc2a6fb05dfeb1955) 提供公开的媒体证据验证接口。
-- [media-platform-specs 0.1.0-alpha.17](https://github.com/kongbu0621/media-platform-specs/tree/24a701282477b393cfa4d5bdd668329a5ffe0a18) 提供规范摘要和平台判定。
+- [media-quality-core 0.1.0-alpha.17](https://github.com/kongbu0621/media-quality-core/tree/25dd8ccc01a67bd9f01d743a6879479307e9a041) 提供公开的媒体证据验证接口。
+- [media-platform-specs 0.1.0-alpha.18](https://github.com/kongbu0621/media-platform-specs/tree/2cde272433fb54910307eb6ec996797471a2a8e9) 提供规范摘要和平台判定。
 - [async-resource-scope 0.1.0](https://github.com/kongbu0621/async-resource-scope/tree/a06e45c1c072e12dc1f167d5967d57e3e6beb360) 管理每次运行的中断、借用与清理。
 
 在本仓运行以下命令。
@@ -125,7 +129,7 @@ npm pack
 独立使用时在四个已构建仓库分别运行 `npm pack`，将产出的四个包放在消费项目目录，执行以下命令。三个运行时 peer 均用准确版本，示例无需账号。
 
 ```sh
-npm install ./kongbu0621-media-quality-core-0.1.0-alpha.16.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.17.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.26.tgz
+npm install ./kongbu0621-media-quality-core-0.1.0-alpha.17.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.18.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.27.tgz
 node node_modules/@kongbu0621/media-publisher-core/examples/local.mjs
 ```
 
