@@ -29,6 +29,25 @@ test('T02 T04 obsolete inspection cannot become a formal plan or an approval', t
   assert.equal(adapter.hits().length, 0)
 })
 
+test('T02 T04 formal decisions locate a selection error separately from a conflicting report', () => {
+  const data = input()
+  data.video.primary = 1
+  const video = createPlan(data)
+  assert.equal(video.state, 'BLOCKED')
+  for (const { decision } of video.targets) {
+    assert.equal(decision.actions.UPLOAD, 'UNRESOLVED')
+    assert.equal(decision.issues.find(i => i.code === 'VIDEO_MISSING')?.path, 'video.primary')
+  }
+  const fresh = input()
+  fresh.targets[0].cover.report.byteLength++
+  const cover = createPlan(fresh)
+  assert.equal(cover.state, 'BLOCKED')
+  const [first, second] = cover.targets
+  assert.equal(first.decision.issues.find(i => i.code === 'BINDING')?.path, 'cover.report.byteLength')
+  assert.equal(first.decision.actions.COVER, 'UNRESOLVED')
+  assert.equal(second.decision.state, 'ALLOW')
+})
+
 test('T04 write gate checks only the affected target and cannot reuse an old verdict', () => {
   const plan = structuredClone(createPlan(input()))
   const [a, b] = plan.targets

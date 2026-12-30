@@ -1,5 +1,13 @@
 # P0b-R 验收记录
 
+## α21 正式计划的证据问题定位
+
+2026-12-30 在 Linux、Node.js 24.24.0 使用 `npm ci --offline`，配套 Quality α12 `be8a9ca`、Specs α13 `f5ef869`、Scope 0.1.0。`npm test` 通过 896 项，`npm run test:pack` 的独立安装、消费端类型、预演和恢复均通过。
+
+- [正式计划回归](../test/media-contract.test.mjs)中视频主流选择错误使两端上传未确定，均指向 `video.primary`。只有甲的封面报告长度不符时，甲指向 `cover.report.byteLength`，乙仍通过，整批计划阻断。
+- [升级回归](../test/upgrade.mjs)从 α12 至 α20 九版分别模拟接收前、接收后中断。异路径副本拒绝，原位恢复后总接收数分别为 1 和 2。未出现重复接收。
+- `npm run test:matrix` 通过 1,227 种执行顺序。`npm run test:mutations` 检出 260 个运行时变异。
+
 ## α20 恢复时中断旧读取
 
 2026-12-30 在 Linux、Node.js 24.24.0 下用独立目录执行 `npm ci --offline`，配套 Quality α11 `4661b2f`、Specs α12 `93dc954`、Scope 0.1.0。`npm test` 通过 895 项，`npm run test:pack` 的独立安装、类型、预演和恢复均通过。
