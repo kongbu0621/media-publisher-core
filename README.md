@@ -1,12 +1,12 @@
 # media-publisher-core
 
-**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.27 开发候选**
+**多平台媒体发布引擎 · P0b-R · 0.1.0-alpha.28 开发候选**
 
 把审阅过的计划拆成独立目标，在本机 SQLite 保存每次提交、撤销、平台回执和恢复依据。重启后能区分已发布、仍在审核、已停止后续步骤和结果未知。内置适配器只模拟本机接收，不连接真实平台。
 
 | 入口 | 能力 |
 | --- | --- |
-| `@kongbu0621/media-publisher-core` | P0a 的 `plan`、`comparePreview`、`simulatedTargets`。`PreviewPlan/v1` 仅供预演 |
+| `@kongbu0621/media-publisher-core` | P0a 的 `plan`、`comparePreview`、`simulatedTargets`。`PreviewPlan/v1` 仅供预演。`prepareLocalKit` 只生成本地材料清单 |
 | `@kongbu0621/media-publisher-core/engine` | `createPlan`、`approvalFor`、`Publisher`、`inspect`。正式计划须经可信宿主批准 |
 | `@kongbu0621/media-publisher-core/simulation` | 本地模拟宿主和平台，独立记录每次接收，可控丢响应和迟到证据 |
 
@@ -20,7 +20,7 @@
 
 ## alpha.27 核对通用检查与计划判定
 
-配套 Quality α17、Specs α18。双轨解码器均未启动的旧报告须复检，另一轨确实解码失败则按损坏处理。两种情况均不能批准新提交，按原操作查证的能力单独判断。引擎执行流程与数据库格式不变。
+配套 Quality α17、Specs α19。双轨解码器均未启动的旧报告须复检，另一轨确实解码失败则按损坏处理。两种情况均不能批准新提交，按原操作查证的能力单独判断。引擎执行流程与数据库格式不变。
 
 ## alpha.26 运行中的数据库被替换
 
@@ -109,7 +109,7 @@
 使用 Node.js 24 和 npm。将下列三个同级依赖按顺序放在本仓的相邻同名目录，在各自目录先运行 `npm ci` 和 `npm run build`。精确版本与验证基线如下。
 
 - [media-quality-core 0.1.0-alpha.17](https://github.com/kongbu0621/media-quality-core/tree/25dd8ccc01a67bd9f01d743a6879479307e9a041) 提供公开的媒体证据验证接口。
-- [media-platform-specs 0.1.0-alpha.18](https://github.com/kongbu0621/media-platform-specs/tree/2cde272433fb54910307eb6ec996797471a2a8e9) 提供规范摘要和平台判定。
+- [media-platform-specs 0.1.0-alpha.19](https://github.com/kongbu0621/media-platform-specs/tree/64e2e41b193c24d8e722e814620d7bb65bab4aba) 提供规范摘要和平台判定。
 - [async-resource-scope 0.1.0](https://github.com/kongbu0621/async-resource-scope/tree/a06e45c1c072e12dc1f167d5967d57e3e6beb360) 管理每次运行的中断、借用与清理。
 
 在本仓运行以下命令。
@@ -129,7 +129,7 @@ npm pack
 独立使用时在四个已构建仓库分别运行 `npm pack`，将产出的四个包放在消费项目目录，执行以下命令。三个运行时 peer 均用准确版本，示例无需账号。
 
 ```sh
-npm install ./kongbu0621-media-quality-core-0.1.0-alpha.17.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.18.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.27.tgz
+npm install ./kongbu0621-media-quality-core-0.1.0-alpha.17.tgz ./kongbu0621-media-platform-specs-0.1.0-alpha.19.tgz ./kongbu0621-async-resource-scope-0.1.0.tgz ./kongbu0621-media-publisher-core-0.1.0-alpha.28.tgz
 node node_modules/@kongbu0621/media-publisher-core/examples/local.mjs
 ```
 

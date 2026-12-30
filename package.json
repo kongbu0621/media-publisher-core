@@ -1,10 +1,12 @@
 {
   "name": "@kongbu0621/media-publisher-core",
-  "version": "0.1.0-alpha.27",
+  "version": "0.1.0-alpha.28",
   "type": "module",
   "files": [
     "dist/index.js",
     "dist/index.d.ts",
+    "dist/kit.js",
+    "dist/kit.d.ts",
     "dist/preview-data.js",
     "dist/preview-data.d.ts",
     "dist/engine.js",
@@ -78,7 +80,7 @@
     "@kongbu0621/media-quality-core": "file:../media-quality-core"
   },
   "peerDependencies": {
-    "@kongbu0621/media-platform-specs": "0.1.0-alpha.18",
+    "@kongbu0621/media-platform-specs": "0.1.0-alpha.19",
     "@kongbu0621/async-resource-scope": "0.1.0",
     "@kongbu0621/media-quality-core": "0.1.0-alpha.17"
   }
