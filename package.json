@@ -68,6 +68,7 @@
     "test": "npm run build && tsc -p test/tsconfig.json && node --unhandled-rejections=strict --test --test-timeout=90000 test/*.test.mjs",
     "prepack": "npm run build",
     "test:matrix": "node test/matrix.mjs",
+    "test:history": "npm run build && node test/upgrade-history.mjs",
     "test:mutations": "node test/mutate.mjs",
     "test:pack": "node test/pack.mjs",
     "test:backlog": "node test/backlog.mjs"

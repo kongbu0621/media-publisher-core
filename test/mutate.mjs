@@ -325,29 +325,58 @@ const mutations = [
   ['simulation', "this.#store.checked('pending', () => all", '((_, read) => read())("pending", () => all',
     'queues', 'missing late event blocks approved successor receiver MANUAL']
 ]
-const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
-try {
-  for (const path of ['test', 'examples', 'dist', 'package.json']) cpSync(path, join(dir, path), { recursive: true })
-  symlinkSync(resolve('node_modules'), join(dir, 'node_modules'), 'junction')
-  const run = (args, timeout = 60000) => spawnSync(process.execPath, ['--test', '--test-reporter=spec', ...args], {
-    cwd: dir, encoding: 'utf8', timeout
-  })
-  const tests = files => [files].flat().map(file => 'test/' + file + '.test.mjs')
-  // The baseline runs every affected suite, not a single targeted case.
-  const baseline = run([...new Set(mutations.flatMap(m => tests(m[3])))], 180000)
-  assert.ifError(baseline.error)
-  assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr)
-  for (const [module, from, to, file, pattern] of mutations) {
-    const path = join(dir, 'dist', module + '.js')
-    const source = readFileSync(path, 'utf8')
-    assert.equal(source.split(from).length, 2, from)
-    writeFileSync(path, source.replace(from, to))
-    const r = run(['--test-name-pattern=' + pattern, ...tests(file)])
-    writeFileSync(path, source)
-    assert.ifError(r.error)
-    assert.ok(r.status === 1 && /AssertionError|ERR_ASSERTION/.test(r.stdout) &&
-      !/SyntaxError|timed out|cancelled by parent/.test(r.stdout + r.stderr), from + '\n' + r.stdout + r.stderr)
-    console.log('detected', module, from)
-  }
-  console.log(mutations.length, 'runtime mutations detected')
-} finally { rmSync(dir, { recursive: true, force: true }) }
+// Run the same catalog in every mode. Never infer a passing result from
+// missing code, ambiguous substitutions, failed setup or a surviving mutant.
+const [mode, ...extra] = process.argv.slice(2)
+if (extra.length || (mode !== undefined && !['--check', '--diagnose'].includes(mode)))
+  throw Error('Usage: node test/mutate.mjs [--check|--diagnose]')
+const compiled = new Map()
+const mismatches = []
+for (const [module, from, , , pattern] of mutations) {
+  if (!compiled.has(module)) compiled.set(module, readFileSync(join('dist', module + '.js'), 'utf8'))
+  const count = compiled.get(module).split(from).length - 1
+  if (count !== 1) mismatches.push({ module, pattern, count })
+}
+if (mismatches.length) {
+  console.error(mismatches)
+  throw Error(mismatches.length + ' mutation entries have missing or ambiguous targets')
+}
+if (mode === '--check') {
+  console.log(mutations.length, 'targets matched once each; no mutations executed')
+} else runMutations()
+
+function runMutations() {
+  const dir = mkdtempSync(join(tmpdir(), 'p0b-mutants-'))
+  try {
+    for (const path of ['test', 'examples', 'dist', 'package.json']) cpSync(path, join(dir, path), { recursive: true })
+    symlinkSync(resolve('node_modules'), join(dir, 'node_modules'), 'junction')
+    const run = (args, timeout = 60000) => spawnSync(process.execPath, ['--test', '--test-reporter=spec', ...args], {
+      cwd: dir, encoding: 'utf8', timeout
+    })
+    const tests = files => [files].flat().map(file => 'test/' + file + '.test.mjs')
+    // The baseline runs every affected suite, not a single targeted case.
+    const baseline = run([...new Set(mutations.flatMap(m => tests(m[3])))], 180000)
+    assert.ifError(baseline.error)
+    assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr)
+    const survivors = []
+    for (const [module, from, to, file, pattern] of mutations) {
+      const path = join(dir, 'dist', module + '.js')
+      const source = readFileSync(path, 'utf8')
+      assert.equal(source.split(from).length, 2, from)
+      writeFileSync(path, source.replace(from, to))
+      const r = run(['--test-name-pattern=' + pattern, ...tests(file)])
+      writeFileSync(path, source)
+      assert.ifError(r.error)
+      if (mode === '--diagnose' && r.status === 0) {
+        survivors.push({ module, pattern, from })
+        console.error('SURVIVED', module, pattern, from)
+        continue
+      }
+      assert.ok(r.status === 1 && /AssertionError|ERR_ASSERTION/.test(r.stdout) &&
+        !/SyntaxError|timed out|cancelled by parent/.test(r.stdout + r.stderr), from + '\n' + r.stdout + r.stderr)
+      console.log('detected', module, from)
+    }
+    assert.deepEqual(survivors, [], 'Mutations that passed their targeted tests')
+    console.log(mutations.length, 'runtime mutations detected')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+}

@@ -8,6 +8,14 @@
 - [升级测试](../test/upgrade.mjs)用 α12 至 α27 共十六版的数据库逐一核对接收之前和之后的中断。各版都拒绝异路径恢复，原位重开后接收总数分别为 1 和 2。
 - `npm run test:matrix` 的 1,227 种执行顺序全部通过。`npm run test:mutations` 检出 263 个运行时变异。这两项仅覆盖原有执行链路，新增的本地材料接口另有独立回归。
 
+### 历史版本与变异复测
+
+[复测命令](../README.md#运行)使用本仓当前构建作为读取端。[历史构建脚本](../test/upgrade-history.mjs)按[完整提交清单](../test/history.json)从四个本地 Git 仓库导出源码，核对包名和版本，按各版声明的精确 peer 版本组装依赖。使用当前安装的 TypeScript 编译旧版，不运行旧版安装脚本。旧版构建和模拟库放在临时目录中，不切换工作分支，不读取用户数据库。浅克隆缺少提交时，先补齐相应仓库的历史。
+
+2027-01-01 在 Linux ARM64、Node.js 24.24.0 从 α2 至 α27 分别建库，由 α28 读取。26 个版本均通过[中断恢复检查](../test/upgrade.mjs)。在接收前和接收后中断，原位恢复后分别核实 1 项和 2 项。另含 α6 的[接续放行条件](../test/upgrade-release.mjs) 10 项、α14 的[远端草稿授权](../test/upgrade-draft.mjs) 3 项、α23 的[显示尺寸迁移](../test/upgrade-display.mjs) 3 项。这里使用本机模拟端，结果不计入 914 项单测。
+
+[变异脚本](../test/mutate.mjs)的三种运行方式共用同一份清单。缺失或重复的目标都会使预检失败。默认模式遇到未检出项就退出，诊断模式继续收集并在末尾返回失败。两者都先运行未修改的对照组，只把指定测试的断言失败计为检出。子进程超时、语法错误和对照组失败都会中止检查。2027-01-01 预检的 263 个目标均唯一匹配，诊断模式检出 263 个变异。另在临时副本验证了缺失、重复和两项未检出时的失败退出。
+
 ## α27 通用损坏检查与正式计划
 
 2026-12-30，Linux、Node.js 24.24.0，配套 Quality α17 `25dd8cc`、Specs α18 `2cde272` 和 Scope 0.1.0。`npm ci --offline` 及 `npm test` 通过 912 项，失败、取消和跳过均为零。`npm run test:pack` 独立安装、类型、预演和恢复通过。
@@ -124,6 +132,20 @@
 - 用 [升级测试](../test/upgrade.mjs) 分别读取 α12 `12f2b1f` 和 α13 `89c3537` 创建的目录。接收前、接收后两处中断均拒绝异路径副本。原位接收前分支保持一次接收，接收后分支经四次重启和核对后仍为两次。α13 原位重开不提供旧版保管参数。
 
 ## α13 本地候选
+
+### 从 α12 复现到修复
+
+2026-12-17 在 α12 `12f2b1f` 上，51 项原有对照通过，新增的 15 项断言失败。先在 [dca323b](https://github.com/kongbu0621/media-publisher-core/commit/dca323bd23b10a1dae6352f4217476f08c0b8897) 记录保管与确认规则，再逐步修复。表中每行是该阶段的全量通过数，不能相加。
+
+| 提交 | 复核内容 | 通过数 |
+|---|---|---:|
+| [014aca2](https://github.com/kongbu0621/media-publisher-core/commit/014aca274b33b679276dc830ebeb3d758f2a7fc5) | 首次配对中断后仍保留所选宿主 | 858 |
+| [2575863](https://github.com/kongbu0621/media-publisher-core/commit/2575863eed0c35f66187569ac1ce8ce0fa985a2b) | 恢复前核对宿主、来源与接收端的回执归属 | 863 |
+| [d8066f0](https://github.com/kongbu0621/media-publisher-core/commit/d8066f031a745b96cb5d24ef8bc9c273a4d0bd73) | 撤回请求、完整停止快照和持久确认 | 871 |
+| [81034bd](https://github.com/kongbu0621/media-publisher-core/commit/81034bd4c620fbdd8dd08c98a4b4dc00c9f6f19e) | 拒绝截断的回执快照，核对每次交接 | 874 |
+| [10fd97b](https://github.com/kongbu0621/media-publisher-core/commit/10fd97bf94289130c533df983757b50a8545adf3) | 转发确认只覆盖已持久接收的集合 | 880 |
+
+该轮另有 1,227 种执行顺序通过、254 个运行时变异检出。两项都与[独立模型](verification/faults.mjs)分开计数，进程超时不计为检出。
 
 ### 可复现源码组合
 
