@@ -4,6 +4,14 @@ Node.js 24，ESM。根入口保留 P0a 的 `plan`、`comparePreview` 和 `simula
 
 **α13 升级入口**　已有模拟目录先按[保管链迁移](DATABASE.md#alpha13-保管链迁移)核对停写快照。旧版已配对的宿主也需要 `legacyCustody`。本页的初始化示例只适用于全新空目录。
 
+## 本地材料清单
+
+包根 `prepareLocalKit({ platform, video, cover, title, description, tags })` 接受 `douyin` 或 `wechat-channels`、一条视频、可选封面和按项保留的标签。要求非空标题、有效文案、与原文件摘要和字节数匹配的当前 FULL 证据。视频与封面角色不可互换。输入缺失、报告矛盾和未知平台抛错。
+
+返回 `LocalKit/v1`，包括平台资料、文件摘要、长度、主轨、格式、文案、标签及内容摘要。不会附带源路径或原始工具报告。调用方须按清单复核实际副本。该摘要用于发现预览后的内容变化，不能证明文件来自谁。
+
+此接口只在内存中整理资料，不调用适配器，不创建请求、授权或回执。账号能力仍为 `UNVERIFIED`。未来真实交接仍需独立的账号、入口、计划、授权和结果证据。测试见 `test/kit.test.mjs`。
+
 ## 能力与显示边界
 
 - 自 α25 起，旧报告标为 `DECODE` 但所有解码器均未启动时，`decision.actions.UPLOAD` 为 `UNRESOLVED`，`video.report.reason` 提示 `CONFLICTING_REPORT`。请重检，不要把整批 `BLOCKED` 直接显示为素材损坏。

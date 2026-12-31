@@ -38,8 +38,10 @@ try {
   assert.match(out, /PUBLISHED.*UNKNOWN/)
   assert.match(out, /Verified 2 received 2/)
   run(consumer, process.execPath, '--input-type=module', '-e',
-    `import {plan,comparePreview} from '${name}';import {input} from './run.mjs';
+    `import {plan,comparePreview,prepareLocalKit} from '${name}';import {input} from './run.mjs';
     const x=input();for(const t of x.targets)delete t.mode;
+    const kit=prepareLocalKit({platform:'douyin', video:x.video, title:'demo', description:'', tags:[]});
+    if(kit.destination.mode!=='LOCAL_ONLY')process.exit(1);
     if(!comparePreview(plan(x),x).same)process.exit(1)`)
   cpSync('test/engine.types.ts', join(consumer, 'usage.ts'))
   cpSync('node_modules/@types/node', join(consumer, 'node_modules/@types/node'), { recursive: true })
