@@ -130,6 +130,15 @@ node test/backlog.mjs media snapshot lineage retained
 npm pack
 ```
 
+复测旧版数据库时，四个仓库需保留对应的 Git 历史，系统需提供 Git 和 tar。在上述构建完成后，从本仓运行下列命令。详见[历史版本与变异复测](docs/ACCEPTANCE.md#历史版本与变异复测)。
+
+```sh
+npm run test:history                  # α2 到 α27 全部版本
+npm run test:history -- 6 14 23 27    # 也可只选部分版本
+npm run test:mutations -- --check     # 仅检查每个替换目标在 dist 中恰好出现一次
+npm run test:mutations -- --diagnose  # 运行全部变异并列出未检出项，有遗漏时失败
+```
+
 独立使用时在四个已构建仓库分别运行 `npm pack`，将产出的四个包放在消费项目目录，执行以下命令。三个运行时 peer 均用准确版本，示例无需账号。
 
 ```sh
